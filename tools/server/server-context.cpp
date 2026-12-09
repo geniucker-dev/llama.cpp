@@ -2178,6 +2178,13 @@ private:
         }
 
         if (incomplete) {
+            // Native callers requesting token IDs need this step even while its UTF-8 text is buffered.
+            const auto & params = slot.task->params;
+            if (params.stream && params.return_tokens && params.res_type == TASK_RESPONSE_TYPE_NONE) {
+                auto fragment = result;
+                fragment.text_to_send.clear();
+                send_partial_response(slot, fragment, false);
+            }
             slot.has_next_token = true;
         }
 

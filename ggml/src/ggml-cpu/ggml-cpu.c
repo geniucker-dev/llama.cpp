@@ -1576,8 +1576,6 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
-    const struct ggml_tensor * ids,
-    const int64_t cur_a,
     const int64_t ir0_start,
     const int64_t ir0_end,
     const int64_t ir1_start,
@@ -1603,9 +1601,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
-                const int64_t _i12 = ir1; // logical row index for this expert
-
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
+                const struct mmid_row_mapping row_mapping = matrix_rows[ir1];
                 const int id       = row_mapping.i1; // selected expert index
 
                 const int64_t  i11 = id % ne11;
@@ -1690,6 +1686,101 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+#if defined(__AVX2__)
+enum { MMID_VERIFY_MAX_ROUTES = 6*8 };
+
+struct mmid_verify_queue {
+    atomic_int next_tile;
+    int n_groups;
+    int n_masked;
+    int experts[MMID_VERIFY_MAX_ROUTES];
+    struct mmid_row_mapping masked[MMID_VERIFY_MAX_ROUTES];
+};
+
+static bool ggml_compute_forward_mul_mat_id_verify(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst,
+        int64_t * matrix_row_counts,
+        struct mmid_row_mapping * matrix_rows,
+        struct mmid_verify_queue * queue,
+        bool tiled) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids = dst->src[2];
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t n_as = src0->ne[2];
+
+    if (ith == 0) {
+        bool use_tiled = false;
+        queue->n_groups = 0;
+        queue->n_masked = 0;
+        memset(matrix_row_counts, 0, n_as*sizeof(*matrix_row_counts));
+
+        for (int token = 0; token < ids->ne[1]; ++token) {
+            const char * id_row = (const char *) ids->data + token*ids->nb[1];
+            for (int slot = 0; slot < ids->ne[0]; ++slot) {
+                const int32_t expert = *(const int32_t *) (id_row + slot*ids->nb[0]);
+                GGML_ASSERT(expert == -1 || (expert >= 0 && expert < n_as));
+                const struct mmid_row_mapping route = {slot, token};
+                if (expert == -1) {
+                    queue->masked[queue->n_masked++] = route;
+                    continue;
+                }
+
+                const int64_t n_rows = matrix_row_counts[expert]++;
+                if (n_rows == 0) {
+                    queue->experts[queue->n_groups++] = expert;
+                }
+                MMID_MATRIX_ROW(expert, n_rows) = route;
+                // Preserve the generic tiled arithmetic when that kernel would run.
+                use_tiled |= tiled && n_rows + 1 >= 8;
+            }
+        }
+        if (use_tiled) {
+            queue->n_groups = -1;
+        }
+        atomic_store_explicit(&queue->next_tile, nth, memory_order_relaxed);
+    }
+    ggml_barrier(params->threadpool);
+
+    if (queue->n_groups < 0) {
+        // The generic dispatcher reuses these work bytes for its own counters.
+        ggml_barrier(params->threadpool);
+        return false;
+    }
+
+    if (ith == 0) {
+        static atomic_bool reported = false;
+        if (!atomic_load_explicit(&reported, memory_order_relaxed) &&
+                !atomic_exchange_explicit(&reported, true, memory_order_relaxed)) {
+            GGML_LOG_INFO("%s: using shared CPU verification expert tiles\n", __func__);
+        }
+    }
+
+    for (int index = ith; index < queue->n_masked; index += nth) {
+        const struct mmid_row_mapping route = queue->masked[index];
+        char * row = (char *) dst->data + route.i1*dst->nb[1] + route.i2*dst->nb[2];
+        memset(row, 0, dst->ne[0]*sizeof(float));
+    }
+
+    const int tile_rows = src0->ne[0] == 2048 ? 32 : 64;
+    const int tiles_per_expert = (int) src0->ne[1] / tile_rows;
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_K, src1->ne[0]);
+    for (int tile = ith; tile < queue->n_groups*tiles_per_expert;
+            tile = atomic_fetch_add_explicit(&queue->next_tile, 1, memory_order_relaxed)) {
+        const int expert = queue->experts[tile / tiles_per_expert];
+        const int start = (tile % tiles_per_expert)*tile_rows;
+        ggml_compute_forward_mul_mat_id_one_chunk(
+            dst, src0, src1, start, start + tile_rows, 0, matrix_row_counts[expert],
+            (const char *) src0->data + expert*src0->nb[2], &MMID_MATRIX_ROW(expert, 0),
+            row_size, false, params->wdata
+        );
+    }
+    return true;
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1744,7 +1835,8 @@ static void ggml_compute_forward_mul_mat_id(
 
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
-    char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
+    const size_t tiled_wsize = ggml_tiled_wdata_size(nth, dst);
+    char * tiled_scratch = incr_ptr_aligned(&wdata_cur, tiled_wsize, 64);
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
@@ -1788,6 +1880,88 @@ static void ggml_compute_forward_mul_mat_id(
         }
 #endif
     }
+
+#if defined(__AVX2__)
+    // Ordinary Qwen expert storage, one token. Spread the selected experts' output
+    // rows over one queue so faster workers do not wait for the largest fixed slice.
+    const bool decode_shape =
+        (type == GGML_TYPE_Q4_K && ne00 == 2048 && ne01 == 512) ||
+        ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne00 == 512 && ne01 == 2048);
+    if (decode_shape && nth > 1 && n_as == 256 && n_ids == 8 && ids->ne[1] == 1 &&
+            src1->type == GGML_TYPE_F32 && src0->extra == NULL && dst->src[3] == NULL &&
+            !params->use_ref && !ggml_is_numa()) {
+        const char * id_data = (const char *) ids->data;
+        const int32_t first = *(const int32_t *) id_data;
+        const int32_t second = *(const int32_t *) (id_data + ids->nb[0]);
+        const char * force_tiled = tiled_wsize != 0 ? getenv("GGML_CPU_TILED_MM_FORCE") : NULL;
+        // The regular path may tile eight rows for one valid expert or honor forced tiling.
+        const bool repeated_expert = first != -1 && first == second;
+        if (tiled_wsize == 0 || (!repeated_expert && !(force_tiled && atoi(force_tiled) == 1))) {
+            if (ith == 0 && tiled_wsize != 0 && first == -1 && second == -1) {
+                static atomic_bool masked_reported = false;
+                if (!atomic_exchange_explicit(&masked_reported, true, memory_order_relaxed)) {
+                    GGML_LOG_INFO("%s: using shared CPU Decode tiles with two leading -1 IDs\n", __func__);
+                }
+            }
+            atomic_int * next_tile = (atomic_int *) atomic_current_chunk;
+            if (ith == 0) {
+                atomic_store_explicit(next_tile, nth, memory_order_relaxed);
+                static atomic_bool reported = false;
+                if (!atomic_load_explicit(&reported, memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&reported, true, memory_order_relaxed)) {
+                    GGML_LOG_INFO("%s: using shared CPU Decode expert tiles\n", __func__);
+                }
+            }
+            ggml_barrier(params->threadpool);
+
+            const int tile_rows = ne00 == 2048 ? 32 : 64;
+            const int tiles_per_slot = (int) ne01 / tile_rows;
+            const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+            for (int tile = ith; tile < n_ids * tiles_per_slot;
+                    tile = atomic_fetch_add_explicit(next_tile, 1, memory_order_relaxed)) {
+                const int slot = tile / tiles_per_slot;
+                const int start = (tile % tiles_per_slot) * tile_rows;
+                const int32_t expert = *(const int32_t *) (id_data + slot * ids->nb[0]);
+                assert(expert == -1 || (expert >= 0 && expert < n_as));
+                if (expert == -1) {
+                    memset((char *) dst->data + slot * nb1 + start * sizeof(float), 0, tile_rows * sizeof(float));
+                    continue;
+                }
+
+                const struct mmid_row_mapping row = {slot, 0};
+                const char * src0_cur = (const char *) src0->data + expert * nb02;
+                ggml_compute_forward_mul_mat_id_one_chunk(
+                    dst, src0, src1, start, start + tile_rows, 0, 1,
+                    src0_cur, &row, row_size, src1_cont, params->wdata
+                );
+            }
+            return;
+        }
+    }
+
+    // Standard routed verifier shapes. The existing conversion above respects F32
+    // input strides; the route map carries the original (top-k slot, token) pair.
+    if (decode_shape && nth > 1 && n_as == 256 && n_ids == 8 &&
+            2 <= ids->ne[1] && ids->ne[1] <= 6 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ids->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_F32 &&
+            (ne11 == 1 || ne11 == n_ids) && ne12 == ids->ne[1] && ne13 == 1 &&
+            ne0 == ne01 && ne1 == n_ids && ne2 == ne12 && ne3 == 1 &&
+            nb1 >= ne0*sizeof(float) && nb2 >= n_ids*nb1 &&
+            ggml_is_contiguous(src0) && src0->extra == NULL && dst->src[3] == NULL &&
+            !params->use_ref && !ggml_is_numa()) {
+        const char * enable = getenv("GGML_CPU_QWEN4_VERIFY_QUEUE");
+        const char * force_tiled = tiled_wsize != 0 ? getenv("GGML_CPU_TILED_MM_FORCE") : NULL;
+        if (enable && strcmp(enable, "1") == 0 && !(force_tiled && atoi(force_tiled) == 1)) {
+            GGML_ASSERT(sizeof(struct mmid_verify_queue) <= n_as*sizeof(*atomic_current_chunk));
+            // The normal dispatch counters are unused while this queue owns the op.
+            struct mmid_verify_queue * queue = (void *) atomic_current_chunk;
+            if (ggml_compute_forward_mul_mat_id_verify(
+                    params, dst, matrix_row_counts, matrix_rows, queue, tiled_wsize != 0)) {
+                return;
+            }
+        }
+    }
+#endif
 
     if (ith == 0) {
         // initialize matrix_row_counts
@@ -1872,9 +2046,9 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
             ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
+                dst, src0, src1,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, &MMID_MATRIX_ROW(cur_a, 0), row_size, src1_cont, wdata
             );
 
             if (nth >= nchunk0 * nchunk1) {

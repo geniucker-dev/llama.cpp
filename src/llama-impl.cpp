@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "llama-impl.h"
 #include "llama-mmap.h"
 
@@ -36,7 +37,16 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
         mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
     }
 
+    static const bool trace = [] {
+        const char * value = std::getenv("MI50_QWEN4_PLE_IO_TIME");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const bool report = trace && n_rows >= 16384 && std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0;
+    const auto start = report ? ggml_time_us() : 0;
     llama_prefetch(std::move(mr));
+    if (report) {
+        LLAMA_LOG_INFO("qwen4 ple file advice rows=%zu us=%" PRId64 "\n", n_rows, ggml_time_us() - start);
+    }
 }
 
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}

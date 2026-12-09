@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-sched-expert-prefetch.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -1269,6 +1270,17 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    struct {
+        const struct ggml_tensor * source;
+        const struct ggml_tensor * source_base;
+        const void * source_data;
+        const void * base_data;
+        struct ggml_tensor * host;
+        const void * host_data;
+        const struct ggml_cgraph * producer_graph;
+        uint64_t graph_uid;
+    } prefetched_expert_ids;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2156,6 +2168,53 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// The callback API does not expose scheduler copy slots. Keep this handle scoped
+// to the actual callback on this thread, after a full synchronization of the
+// split's GPU. Nested callbacks receive their own handle and restore the caller.
+static thread_local ggml_backend_sched_t expert_prefetch_callback_sched = nullptr;
+
+struct ggml_backend_sched_prefetch_callback_guard {
+    ggml_backend_sched_t previous = expert_prefetch_callback_sched;
+
+    explicit ggml_backend_sched_prefetch_callback_guard(ggml_backend_sched_t sched) {
+        expert_prefetch_callback_sched = sched;
+    }
+
+    ~ggml_backend_sched_prefetch_callback_guard() {
+        expert_prefetch_callback_sched = previous;
+    }
+};
+
+bool ggml_backend_sched_take_prefetched_expert_ids(ggml_backend_t backend, const struct ggml_cgraph * graph,
+        const struct ggml_tensor * source, int32_t * ids) {
+    auto * sched = expert_prefetch_callback_sched;
+    if (sched == nullptr || backend == nullptr || graph == nullptr || source == nullptr || ids == nullptr) {
+        return false;
+    }
+    const auto & staged = sched->prefetched_expert_ids;
+    if (staged.source != source || staged.producer_graph != graph || staged.graph_uid != graph->uid ||
+            sched->prefetch_split <= 0 || sched->prefetch_split >= sched->n_splits ||
+            sched->backends[sched->prefetch_backend_id] != backend) {
+        return false;
+    }
+    const auto * base = source->view_src ? source->view_src : source;
+    const auto & next = sched->splits[sched->prefetch_split];
+    const size_t source_id = ggml_hash_find(&sched->hash_set, source);
+    if (base != staged.source_base || source->data != staged.source_data || base->data != staged.base_data ||
+            source_id == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, source_id) ||
+            tensor_id_copy(source_id, next.backend_id, sched->cur_copy) != staged.host ||
+            staged.host->data != staged.host_data || staged.host->buffer == nullptr ||
+            staged.host->buffer->buft != ggml_backend_dev_host_buffer_type(backend->device) ||
+            source->type != GGML_TYPE_I32 || ggml_nelements(source) != 8 ||
+            !ggml_is_contiguous(source) || !ggml_are_same_layout(source, staged.host)) {
+        return false;
+    }
+
+    memcpy(ids, staged.host_data, 8 * sizeof(int32_t));
+    sched->prefetched_expert_ids = {};
+    return true;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
@@ -2200,9 +2259,17 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_synchronize(split_backend);
     }
 
-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
-        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
-        return false;
+    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input)) {
+        // Only the full stream synchronization just above makes the CPU copy
+        // available here. A pipeline event only orders GPU work and is insufficient.
+        const bool completed_prefetch = sched->events[split_backend_id][sched->cur_copy] == NULL &&
+                sched->prefetched_expert_ids.source != nullptr &&
+                sched->prefetched_expert_ids.producer_graph == &split->graph &&
+                sched->n_prefetched > 0 && sched->prefetch_backend_id == split_backend_id;
+        const ggml_backend_sched_prefetch_callback_guard active(completed_prefetch ? sched : nullptr);
+        if (sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+            return false;
+        }
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -2224,6 +2291,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
 static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
     sched->n_prefetched = 0;
+    sched->prefetched_expert_ids = {};
     if (split_id + 1 >= sched->n_splits) {
         return;
     }
@@ -2234,6 +2302,16 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     if (backend->iface.get_tensor_async == NULL) {
         return;
     }
+    static const bool reuse_expert_ids = [] {
+        const char * env = getenv("GGML_SCHED_QWEN4_MOE_PREFETCH_IDS");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    const auto cpu = sched->backends[next->backend_id];
+    const bool can_share_ids = reuse_expert_ids && sched->n_backends == 2 && sched->n_copies == 1 &&
+            sched->callback_eval == nullptr && sched->callback_copy != nullptr &&
+            ggml_backend_dev_type(backend->device) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            !ggml_backend_is_meta(backend) &&
+            ggml_backend_dev_type(cpu->device) == GGML_BACKEND_DEVICE_TYPE_CPU && cpu->iface.synchronize == nullptr;
 
     for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
         struct ggml_tensor * input = next->inputs[i];
@@ -2271,6 +2349,14 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 
         ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
         sched->prefetched[sched->n_prefetched++] = input;
+        if (can_share_ids && sched->prefetched_expert_ids.source == nullptr &&
+                input->type == GGML_TYPE_I32 && ggml_nelements(input) == 8 && ggml_is_contiguous(input) &&
+                input->data != nullptr && base->data != nullptr && input_cpy->data != nullptr &&
+                input_cpy->buffer->buft == ggml_backend_dev_host_buffer_type(backend->device) &&
+                ggml_are_same_layout(input, input_cpy)) {
+            sched->prefetched_expert_ids = { input, base, input->data, base->data,
+                input_cpy, input_cpy->data, &split->graph, split->graph.uid };
+        }
     }
 
     if (sched->n_prefetched > 0) {
@@ -2484,6 +2570,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    sched->prefetched_expert_ids = {};
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
