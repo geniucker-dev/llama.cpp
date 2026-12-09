@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "qsa-selected.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -128,10 +129,138 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 }
 
 #ifdef GGML_USE_HIP
+static constexpr int qsa_compact_threads = 256;
+static constexpr int qsa_compact_items = 4;
+static constexpr int qsa_compact_tile = qsa_compact_threads*qsa_compact_items;
+
+__launch_bounds__(qsa_compact_threads, 1)
+static __global__ void flash_attn_qsa_compact_count(const half * mask, int32_t * tile_counts, const int n_kv) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.x;
+    const int tile = blockIdx.x;
+    __shared__ int warp_counts[qsa_compact_threads/warp_size];
+
+    int count = 0;
+#pragma unroll
+    for (int item = 0; item < qsa_compact_items; ++item) {
+        const int row = tile*qsa_compact_tile + item*qsa_compact_threads + tid;
+        count += row < n_kv && isfinite(__half2float(mask[row]));
+    }
+    count = warp_reduce_sum<warp_size, true>(count);
+    if (tid % warp_size == 0) {
+        warp_counts[tid/warp_size] = count;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int total = 0;
+#pragma unroll
+        for (int warp = 0; warp < qsa_compact_threads/warp_size; ++warp) {
+            total += warp_counts[warp];
+        }
+        tile_counts[tile] = total;
+    }
+}
+
+__launch_bounds__(qsa_compact_threads, 1)
+static __global__ void flash_attn_qsa_compact_scatter(
+        const half * mask, const int32_t * tile_counts, int32_t * indices, int32_t * count_ptr, const int n_kv, const int n_kv_max) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    const int tile = blockIdx.x;
+    const bool last_tile = tile + 1 == int(gridDim.x);
+    if (!last_tile && tile_counts[tile] == 0) {
+        return;
+    }
+
+    __shared__ int tile_offset;
+    __shared__ int warp_counts[qsa_compact_threads/warp_size];
+    if (warp == 0) {
+        int offset = 0;
+        for (int i = lane; i < tile; i += warp_size) {
+            offset += tile_counts[i];
+        }
+        offset = warp_reduce_sum<warp_size, true>(offset);
+        if (lane == 0) {
+            tile_offset = offset;
+        }
+    }
+
+    const int first_row = tile*qsa_compact_tile + warp*qsa_compact_items*warp_size + lane;
+    ggml_cuda_thread_mask_t selected[qsa_compact_items];
+    int warp_count = 0;
+#pragma unroll
+    for (int item = 0; item < qsa_compact_items; ++item) {
+        const int row = first_row + item*warp_size;
+        selected[item] = ggml_cuda_ballot(row < n_kv && isfinite(__half2float(mask[row])));
+        warp_count += ggml_cuda_popc(selected[item]);
+    }
+    if (lane == 0) {
+        warp_counts[warp] = warp_count;
+    }
+    __syncthreads();
+
+    // Padding and the selected rows write disjoint ranges.
+    if (last_tile) {
+        const int count = min(tile_offset + tile_counts[tile], n_kv_max);
+        if (tid == 0) {
+            *count_ptr = count;
+        }
+        for (int i = count + tid; i < n_kv_max; i += qsa_compact_threads) {
+            indices[i] = -1;
+        }
+    }
+    if (tile_offset >= n_kv_max) {
+        return;
+    }
+
+    int offset = tile_offset;
+    for (int i = 0; i < warp; ++i) {
+        offset += warp_counts[i];
+    }
+    const ggml_cuda_thread_mask_t lane_bit = ggml_cuda_thread_mask_t(1) << lane;
+#pragma unroll
+    for (int item = 0; item < qsa_compact_items; ++item) {
+        const int dst = offset + ggml_cuda_popc(selected[item] & (lane_bit - 1));
+        if ((selected[item] & lane_bit) && dst < n_kv_max) {
+            indices[dst] = first_row + item*warp_size;
+        }
+        offset += ggml_cuda_popc(selected[item]);
+    }
+}
+
+void ggml_cuda_flash_attn_ext_qsa_parallel_compact_mask(
+        const ggml_tensor * mask, ggml_cuda_pool_alloc<int> & indices, const int n_kv_max, cudaStream_t stream) {
+    const int n_kv = mask->ne[0];
+    const int n_tiles = (n_kv + qsa_compact_tile - 1) / qsa_compact_tile;
+    indices.alloc(size_t(n_kv_max) + 1 + n_tiles);
+    int32_t * counts = indices.ptr + n_kv_max;
+    int32_t * tile_counts = counts + 1;
+
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_tiles), dim3(qsa_compact_threads), 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_qsa_compact_count, launch_params, (const half *) mask->data, tile_counts, n_kv);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_kernel_launch(flash_attn_qsa_compact_scatter, launch_params,
+        (const half *) mask->data, tile_counts, indices.ptr, counts, n_kv, n_kv_max);
+    CUDA_CHECK(cudaGetLastError());
+
+    static const bool logged = [n_kv, n_kv_max, n_tiles] {
+        GGML_LOG_INFO("ggml_cuda: QSA parallel mask compaction active (n_kv=%d, n_kv_max=%d, tiles=%d)\n", n_kv, n_kv_max, n_tiles);
+        return true;
+    }();
+    GGML_UNUSED(logged);
+}
+
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
+
+    if (dst->src[8]) {
+        return cc == GGML_CUDA_CC_VEGA20 && DKQ == 256 && DV == 256 && qwen4_fa_selected_valid(dst);
+    }
 
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t n_kv = K->ne[1];
@@ -595,12 +724,99 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     return nullptr;
 }
 
+#ifdef GGML_USE_HIP
+static bool ggml_cuda_qwen4_qsa_two_rows(const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * two_rows = std::getenv("GGML_CUDA_QSA_TWO_ROW");
+        const char * sparse_vec = std::getenv("GGML_CUDA_QSA_SPARSE_VEC");
+        const char * parallel_compact = std::getenv("GGML_CUDA_QSA_PARALLEL_COMPACT");
+        return two_rows && two_rows[0] == '1' && two_rows[1] == '\0' &&
+            sparse_vec && sparse_vec[0] == '1' && sparse_vec[1] == '\0' &&
+            parallel_compact && parallel_compact[0] == '1' && parallel_compact[1] == '\0';
+    }();
+    if (!enabled || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_VEGA20) {
+        return false;
+    }
+
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * v = dst->src[2];
+    const auto * mask = dst->src[3];
+    const int64_t n_kv = k->ne[1];
+    constexpr int bound = 2051;
+    const int64_t n_rows = q->ne[1];
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 256 || n_rows < 2 || n_rows > 8 || q->ne[2] != 16 || q->ne[3] != 1 ||
+        q->nb[0] != sizeof(float) || q->nb[1] % 16 || q->nb[2] % 16 || q->nb[3] % 16 ||
+        k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || k->ne[0] != 256 || v->ne[0] != 256 ||
+        k->ne[2] != 2 || v->ne[2] != 2 || k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != n_kv ||
+        n_kv < 32768 || n_kv > 1048576 || n_kv % FATTN_KQ_STRIDE || bound > n_kv/8 ||
+        !mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != n_kv ||
+        mask->ne[1] != n_rows || mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_is_contiguous(mask) ||
+        dst->type != GGML_TYPE_F32 || dst->ne[0] != 256 || dst->ne[1] != 16 ||
+        dst->ne[2] != n_rows || dst->ne[3] != 1 || !ggml_is_contiguous(dst) ||
+        ggml_get_op_params_i32(dst, 4) != bound || ggml_get_op_params_f32(dst, 1) != 0.0f ||
+        ggml_get_op_params_f32(dst, 2) != 0.0f) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return false;
+        }
+    }
+
+    // The producer can expose at most 512 four-cell pools plus three tail cells per row.
+    const auto * producer = mask->op == GGML_OP_RESHAPE && mask->view_offs == 0 ? mask->src[0] : mask;
+    if (!producer || producer->op != GGML_OP_TOP_K_MASK) {
+        return false;
+    }
+    const auto * seed = producer->src[0];
+    const auto * picks = producer->src[1];
+    const auto * pools = producer->src[3];
+    const auto * tail = producer->src[4];
+    return seed && seed->op == GGML_OP_FILL && seed->ne[0] == n_kv && ggml_is_vector(seed) &&
+        ggml_get_op_params_f32(seed, 0) == 0.0f && producer->src[2] &&
+        picks && picks->ne[0] == 512 && pools && pools->ne[0] == 4 && tail && tail->ne[0] == 3;
+}
+
+static void ggml_cuda_qwen4_qsa_two_row_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_vec_case_t vec_case) {
+    const auto * q = dst->src[0];
+    const auto * mask = dst->src[3];
+    ggml_tensor row_q = *q;
+    ggml_tensor row_mask = *mask;
+    ggml_tensor row_dst = *dst;
+    row_q.ne[1] = row_mask.ne[1] = row_dst.ne[2] = 1;
+    row_dst.src[0] = &row_q;
+    row_dst.src[3] = &row_mask;
+
+    // The launch copies device pointers and strides. Both rows use the same stream.
+    const size_t n_rows = (size_t) q->ne[1];
+    for (size_t b = 0; b < n_rows; ++b) {
+        row_q.data = static_cast<char *>(q->data) + b*q->nb[1];
+        row_mask.data = static_cast<char *>(mask->data) + b*mask->nb[1];
+        row_dst.data = static_cast<char *>(dst->data) + b*dst->nb[2];
+        vec_case(ctx, &row_dst);
+    }
+
+    static const bool logged = [dst, n_rows] {
+        GGML_LOG_INFO("ggml_cuda: QSA multi-row sparse VEC active (n_rows=%zu, n_kv=%lld)\n", n_rows, (long long) dst->src[1]->ne[1]);
+        return true;
+    }();
+    GGML_UNUSED(logged);
+}
+#endif // GGML_USE_HIP
+
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
     fattn_vec_case_t vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type);
+#ifdef GGML_USE_HIP
+    if (vec_case && ggml_cuda_qwen4_qsa_two_rows(dst)) {
+        ggml_cuda_qwen4_qsa_two_row_vec(ctx, dst, vec_case);
+        return;
+    }
+#endif // GGML_USE_HIP
     if (vec_case == nullptr) {
         static bool warned = false;
         if (!warned) {
@@ -653,6 +869,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * kv_rows = dst->src[5];
+
+#ifdef GGML_USE_HIP
+    if (dst->src[8]) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        return ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]) ?
+            BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+    }
+#endif
 
     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return BEST_FATTN_KERNEL_NONE;
@@ -867,6 +1091,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // If there are no tensor cores available, use the generic tile kernel:
+#ifdef GGML_USE_HIP
+    if (can_use_vector_kernel && ggml_cuda_qwen4_qsa_two_rows(dst)) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
+#endif
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
             if (Q->ne[1] == 1) {

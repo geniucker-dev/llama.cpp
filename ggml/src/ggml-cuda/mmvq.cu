@@ -1,4 +1,43 @@
 #include "mmvq.cuh"
+#include <array>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+struct qwen4_q8_1_cache {
+    using key_t = std::array<int64_t, 12>;
+    static constexpr size_t capacity = 8;
+    struct entry {
+        key_t                                       key;
+        std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc;
+    };
+    std::deque<entry> entries;
+    char * find(const key_t & k) const {
+        for (const auto & e : entries) {
+            if (e.key == k) return e.alloc->get();
+        }
+        return nullptr;
+    }
+    void insert(const key_t & k, std::unique_ptr<ggml_cuda_pool_alloc<char>> a) {
+        if (entries.size() >= capacity) entries.pop_front();
+        entries.push_back({ k, std::move(a) });
+    }
+    void clear() { entries.clear(); }
+};
+std::mutex g_q8_1_mu;
+std::unordered_map<const ggml_backend_cuda_context *, qwen4_q8_1_cache> g_q8_1_caches;
+} // namespace
+
+void qwen4_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry) {
+    std::lock_guard<std::mutex> lk(g_q8_1_mu);
+    auto it = g_q8_1_caches.find(ctx);
+    if (it != g_q8_1_caches.end()) {
+        it->second.clear();
+        if (erase_entry) g_q8_1_caches.erase(it);
+    }
+}
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -216,10 +255,10 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_gcn(ggml_type t
         case GGML_TYPE_Q3_K:    return 4;
         case GGML_TYPE_Q4_0:    return 5;
         case GGML_TYPE_Q4_1:    return 5;
-        case GGML_TYPE_Q4_K:    return 4;
-        case GGML_TYPE_Q5_K:    return 4;
-        case GGML_TYPE_Q6_K:    return 4;
-        case GGML_TYPE_Q8_0:    return 4;
+        case GGML_TYPE_Q4_K:    return 8;
+        case GGML_TYPE_Q5_K:    return 8;
+        case GGML_TYPE_Q6_K:    return 8;
+        case GGML_TYPE_Q8_0:    return 8;
         default:                return MMVQ_MAX_BATCH_SIZE;
     }
 }
@@ -449,9 +488,17 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     }
     // VEGA20 devices are the only devices with dense MMQ -> ggml_cuda_should_use_mmq()
     if (cc == GGML_CUDA_CC_VEGA20) {
-        switch (type) { // tuned on MI50 (gfx906)
+        switch (type) { // tuned on MI50 (gfx906) (upstream #33448)
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+                return ne11 <= 4;
+            case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
-                return ne11 <= 7;
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 5;
             case GGML_TYPE_NVFP4:
                 return ne11 <= 6;
             default:
@@ -753,9 +800,21 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
-    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
+    if (ncols_dst == 1 && ids) {
+        const int32_t id = shared_expert ? 0 : ids[channel_dst];
+        if (id < 0) {
+            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+            }
+            return;
+        }
+        channel_x = id;
+        channel_y = fastmodulo(channel_dst, nchannels_y);
+    } else {
+        channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+        channel_y = channel_dst;
+    }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
@@ -1034,7 +1093,14 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    const int32_t id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    if (id < 0) {
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+    const uint32_t channel_x = id;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
@@ -1642,12 +1708,38 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    const size_t  q8_1_nbytes = (size_t) ne13 * ne12 * ne11 * ne10_padded * sizeof(block_q8_1) / QK8_1;
+    const int64_t q_s11 = src1->nb[1] / ts_src1;
+    const int64_t q_s12 = src1->nb[2] / ts_src1;
+    const int64_t q_s13 = src1->nb[3] / ts_src1;
+    static const bool q8_1_cache_off = [] {
+        const char * e = std::getenv("GGML_CUDA_NO_Q8_1_CACHE");
+        return e && strcmp(e, "1") == 0;
+    }();
+    const qwen4_q8_1_cache::key_t q8_1_key = {
+        (int64_t) (uintptr_t) src1, (int64_t) (uintptr_t) src1->data, (int64_t) src1->type,
+        ne10, ne11, ne12, ne13, q_s11, q_s12, q_s13, ne10_padded, (int64_t) (uintptr_t) stream
+    };
+    std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_owned;
+    char * src1_q8_1_ptr = nullptr;
+    if (!q8_1_cache_off) {
+        std::lock_guard<std::mutex> lk(g_q8_1_mu);
+        src1_q8_1_ptr = g_q8_1_caches[&ctx].find(q8_1_key);
+    }
+    if (src1_q8_1_ptr == nullptr) {
+        q8_1_owned = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_1_nbytes);
+        src1_q8_1_ptr = q8_1_owned->get();
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, q_s11, q_s12, q_s13, ne10_padded, ne11, ne12, ne13, stream);
+        if (!q8_1_cache_off) {
+            std::lock_guard<std::mutex> lk(g_q8_1_mu);
+            g_q8_1_caches[&ctx].insert(q8_1_key, std::move(q8_1_owned));
+        }
+    } else {
+        static const bool logged_q8 = [] {
+            GGML_LOG_INFO("ggml_cuda: q8_1 src1 cache active (8-entry bounded)\n");
+            return true;
+        }();
+        GGML_UNUSED(logged_q8);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1673,7 +1765,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

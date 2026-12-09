@@ -992,7 +992,10 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+extern void qwen4_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry);
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    qwen4_q8_1_cache_clear(this, true);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -2306,7 +2309,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            const int mmvq_lim = src0->ne[2] > 512 ? MMVQ_MAX_BATCH_SIZE : get_mmvq_mmid_max_batch(src0->type, cc);
+            if (dst->ne[2] <= mmvq_lim) {
                 return false;
             }
         } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
@@ -2359,9 +2363,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
+        if ((!use_mmq_few || src0->ne[2] > 512) && ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+                const int mmvq_mmid_max = src0->ne[2] > 512 ? MMVQ_MAX_BATCH_SIZE : get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
@@ -2581,6 +2585,8 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
+#include "moe-dev-route-hip.inc"
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2596,6 +2602,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
+#ifdef GGML_USE_HIP
+            if (ggml_cuda_try_qwen4_moe_dev_route(ctx, dst)) {
+                break;
+            }
+#endif
             ggml_cuda_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
@@ -2788,6 +2799,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_out_prod(ctx, dst);
             break;
         case GGML_OP_SCALE:
+#ifdef GGML_USE_HIP
+            if (ggml_cuda_try_qwen4_moe_dev_merge(ctx, dst)) {
+                break;
+            }
+#endif
             ggml_cuda_op_scale(ctx, dst);
             break;
         case GGML_OP_SQR:
@@ -3530,6 +3546,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    qwen4_q8_1_cache_clear(cuda_ctx, false);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3587,6 +3604,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    qwen4_q8_1_cache_clear(cuda_ctx, false);
 
     return GGML_STATUS_SUCCESS;
 }
@@ -4879,6 +4897,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+#ifdef GGML_USE_HIP
+    if (strcmp(name, "qwen4_moe_dev_alloc_v1") == 0) {
+        return (void *)qwen4_moe_dev_alloc_v1;
+    }
+    if (strcmp(name, "qwen4_moe_dev_free_v1") == 0) {
+        return (void *)qwen4_moe_dev_free_v1;
+    }
+#endif
     return nullptr;
 }
 

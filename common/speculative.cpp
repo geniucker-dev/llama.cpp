@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "dflash-layer-input.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1115,8 +1116,9 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
+        const auto variant = llama_model_dflash_variant(model_dft);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1226,7 +1228,17 @@ public:
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            int32_t start_off = 0;
+            if (n_rows > 256) {
+                static const int32_t df_tail = [] {
+                    const char * env = std::getenv("MI50_QWEN4_DFLASH_TAIL_MAX");
+                    return env ? std::atoi(env) : 0;
+                }();
+                if (df_tail >= 256 && n_rows > df_tail) {
+                    start_off = n_rows - df_tail;
+                }
+            }
+            for (int32_t offset = start_off; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
@@ -1922,6 +1934,44 @@ public:
     }
 };
 
+
+static bool qwen4_mtp_tail_only_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("MI50_QWEN4_MTP_TAIL_ONLY");
+        return env && std::strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+static int32_t qwen4_mtp_tail_max() {
+    static const int32_t val = [] {
+        const char * env = std::getenv("MI50_QWEN4_MTP_TAIL_MAX");
+        const int v = env ? std::atoi(env) : 4096;
+        return v >= 128 ? v : 4096;
+    }();
+    return val;
+}
+
+static void qwen4_mtp_ensure_kv_room(llama_context * ctx_dft, llama_seq_id seq_id, int32_t add_tokens, llama_pos next_pos_max) {
+    auto * mem = llama_get_memory(ctx_dft);
+    if (!mem) {
+        return;
+    }
+    const int32_t n_ctx_d = (int32_t) llama_n_ctx(ctx_dft);
+    const llama_pos pmin = llama_memory_seq_pos_min(mem, seq_id);
+    const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
+    if (pmin < 0 || pmax < 0) {
+        return;
+    }
+    const int64_t high = (int64_t) std::max(pmax, next_pos_max);
+    const int64_t span = high - (int64_t) pmin + 1 + add_tokens;
+    if (span >= (int64_t) n_ctx_d - 64) {
+        const int64_t keep = std::max<int64_t>(1024, (int64_t) n_ctx_d / 2);
+        const llama_pos cut = (llama_pos) std::max<int64_t>((int64_t) pmin + 1, high - keep);
+        llama_memory_seq_rm(mem, seq_id, -1, cut);
+    }
+}
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2126,28 +2176,50 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        bool any_output = false;
+        for (int k = 0; k < n_tokens; ++k) {
+            if (batch_in.tokens[k].output) {
+                any_output = true;
+                break;
+            }
+        }
+        const bool skip_draft_prefill = qwen4_mtp_tail_only_enabled() && !is_mem_shared && n_tokens > 8 && !any_output;
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        if (!is_mem_shared && !skip_draft_prefill) {
             batch.clear();
 
-            // pair each token with the tgt embedding shifted right by one position, and
-            // the first token of each sequence with the pending embedding from a previous run
-            // assumes that the tokens in the batch are sequential for each sequence
-            // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
-            //                                                       ^--- this is a problem
-            // TODO:this is generally true, but would be nice to assert it
+            int k_start = 0;
+            if (qwen4_mtp_tail_only_enabled() && n_tokens > 8) {
+                const int32_t n_ctx_d = (int32_t) llama_n_ctx(ctx_dft);
+                const int32_t max_tail = std::min(qwen4_mtp_tail_max(), std::max(128, n_ctx_d - 1024));
+                if (n_tokens > max_tail) {
+                    k_start = n_tokens - max_tail;
+                }
+            }
+
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] >= 0) {
+                    if (i_batch_beg[seq_id] >= 0 && i_batch_beg[seq_id] >= k_start) {
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
                     }
                 }
             }
 
+            // Ensure rolling draft KV room before inserting this batch
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_end[seq_id] >= k_start) {
+                    const int32_t first_k = std::max(k_start, i_batch_beg[seq_id]);
+                    const int32_t add_n = i_batch_end[seq_id] - first_k + 1;
+                    const llama_pos p_hi = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    qwen4_mtp_ensure_kv_room(ctx_dft, seq_id, add_n, p_hi);
+                }
+            }
+
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
-            for (int k = 0; k < n_tokens; ++k) {
+            for (int k = k_start; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
@@ -2228,15 +2300,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            verify_h[seq_id].resize((size_t) h_rows * n_embd);
+            if (h_rows > 8) {
+                // Prefill chunk: only the last row is needed for pending_h (avoid 256 MiB host copy)
+                const float * h_last = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + h_rows - 1);
+                verify_h[seq_id].resize((size_t) n_embd);
+                std::memcpy(verify_h[seq_id].data(), h_last, row_bytes);
+                verify_h_rows[seq_id] = 1;
+                std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
+            } else {
+                verify_h[seq_id].resize((size_t) h_rows * n_embd);
 
-            for (int32_t i = 0; i < h_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                for (int32_t i = 0; i < h_rows; ++i) {
+                    const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
+                    std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                }
+
+                std::memcpy(pending_h[seq_id].data(),
+                        verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
             }
-
-            std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
         }
 
         return true;
@@ -2275,6 +2356,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            if (!is_mem_shared) {
+                qwen4_mtp_ensure_kv_room(ctx_dft, seq_id, params.n_max + 2, dp.pos0 + params.n_max);
+            }
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
@@ -3171,6 +3255,13 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+        if (const char * sh = std::getenv("MI50_QWEN4_MTP_SHARE_HEAD"); sh && std::strcmp(sh, "1") == 0) {
+            if (!result.tensor_buft_overrides.empty() && result.tensor_buft_overrides.back().pattern == nullptr) {
+                result.tensor_buft_overrides.pop_back();
+            }
+            result.tensor_buft_overrides.push_back({ "^output\\.weight$", ggml_backend_cpu_buffer_type() });
+            result.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        }
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)
@@ -3249,6 +3340,15 @@ common_speculative_init_result::common_speculative_init_result(
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    if (spec_mtp) {
+        if (const char * env = std::getenv("MI50_QWEN4_MTP_CTX")) {
+            const uint32_t cap = (uint32_t) std::atoi(env);
+            if (cap >= 2048 && cap < cparams.n_ctx) {
+                cparams.n_ctx = cap;
+                LOG_INF("qwen4 slim-mtp: capping draft n_ctx to %u (target %u)\n", cparams.n_ctx, llama_n_ctx(ctx_tgt));
+            }
+        }
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?

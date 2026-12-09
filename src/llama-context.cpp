@@ -10,6 +10,8 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens);
+extern void qwen4_moe_dev_post_sync(llama_moe_cache * cache);
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -22,6 +24,9 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+#include "overlap.inc"
+#include "dflash-layer-input.h"
 
 //
 // llama_context
@@ -620,6 +625,9 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    if (qwen4_overlap_requested() || qwen4_full_bank_requested()) {
+        qwen4_overlap_release(this);
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -831,8 +839,9 @@ void llama_context::sched_reserve() {
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+    const uint32_t n_seqs_pp = (model.arch == LLM_ARCH_QWEN4EXP && n_tokens >= 2048) ? 1u : n_seqs;
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        auto * gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -843,7 +852,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -886,10 +895,10 @@ void llama_context::sched_reserve() {
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, 1,         n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx.get(), model.no_alloc());
         };
 
         if (!gf) {
@@ -939,6 +948,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (moe_cache) {
+        qwen4_moe_dev_post_sync(moe_cache.get());
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1438,11 +1450,22 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+    const bool attn_mix = (lid & LLAMA_DFLASH_ATTN_MIX_LAYER) != 0;
+    lid &= ~LLAMA_DFLASH_ATTN_MIX_LAYER;
+    LLAMA_LOG_DEBUG("%s: lid = %u, enable = %d, attn_mix = %d\n", __func__, lid, enable, attn_mix);
 
-    GGML_ASSERT(lid <= model.hparams.n_layer());
+    const uint32_t capture_count = embd_layer_inp.size();
+    GGML_ASSERT(lid < capture_count);
 
-    cparams.embeddings_layer_inp[lid] = enable;
+    auto & capture = cparams.embeddings_layer_inp;
+    if (attn_mix) {
+        GGML_ASSERT(enable && lid + 1 < capture_count);
+        capture.resize(2*size_t(capture_count), false);
+    }
+    if (capture.size() > capture_count) {
+        capture[capture_count + lid] = attn_mix;
+    }
+    capture[lid] = enable;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
@@ -1509,8 +1532,8 @@ void llama_context::layer_inp_dev_alloc() {
     }
 
     int64_t n_layer_inp = 0;
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        n_layer_inp += enabled ? 1 : 0;
+    for (size_t il = 0; il < embd_layer_inp.size(); ++il) {
+        n_layer_inp += cparams.embeddings_layer_inp[il] ? 1 : 0;
     }
     if (n_layer_inp == 0) {
         return;
@@ -1617,6 +1640,16 @@ bool llama_context::h_nextn_dev_alloc() {
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (value) {
+        static const bool force_host = [] {
+            const char * env = std::getenv("MI50_QWEN4_MTP_HOST_H_NEXTN");
+            return env && std::strcmp(env, "1") == 0;
+        }();
+        if (force_host) {
+            LLAMA_LOG_INFO("qwen4 slim-mtp: using host h_nextn rows (saved GPU h_nextn_dev buffer)\n");
+            return false;
+        }
+    }
     // the device rows are batch rows, so the extraction must not be masked
     if (value && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
         return false;
@@ -1875,8 +1908,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (moe_cache) {
+        qwen4_moe_dev_pre_step(moe_cache.get(), ubatch.n_tokens);
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
+        if (moe_cache) {
+            qwen4_moe_dev_post_sync(moe_cache.get());
+        }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
@@ -2541,7 +2580,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                static const bool tail_only_h = [] {
+                    const char * env = std::getenv("MI50_QWEN4_MTP_TAIL_ONLY");
+                    return env && std::strcmp(env, "1") == 0;
+                }();
+                if (tail_only_h && !masked && n_outputs == 0 && n_rows > 8) {
+                    const size_t last_off = (size_t) (n_rows - 1) * n_embd * sizeof(float);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + (size_t)(n_rows - 1) * n_embd, last_off, n_embd * sizeof(float));
+                } else {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -2686,8 +2734,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         embd_nextn.size = (size_t) n_embd_out * n_batch;
     }
 
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        if (enabled && !cparams.embeddings_layer_inp_dev) {
+    for (size_t il = 0; il < embd_layer_inp.size(); ++il) {
+        if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
             embd_layer_inp_float_count += (size_t) n_embd * n_batch;
         }
     }
@@ -2818,7 +2866,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
     }
-    for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+    for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
         }
@@ -3175,6 +3223,9 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (qwen4_full_bank_requested() && qwen4_full_pipeline_requested()) {
+        qwen4_full_pipeline_finish_graph(this);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -3222,7 +3273,50 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+    const bool full_bank = qwen4_full_bank_requested();
+    const bool selective_overlap = !full_bank && qwen4_overlap_requested();
+    // Wide Prefill bypasses the slot map. A full copy can read the immutable host
+    // bank even if another graph in this context uses cached experts for Decode.
+    bool original_bank = !lctx->moe_cache;
+    if (!original_bank && full_bank && node->ne[2] >= 4092 && ids->ne[0] == 8 &&
+            lctx->model.arch == LLM_ARCH_QWEN4EXP && lctx->moe_cache->get_experts(src)) {
+        for (int il = 0; il < (int) lctx->model.hparams.n_layer(); ++il) {
+            const auto & layer = lctx->model.layers[il];
+            if (src == layer.ffn_gate_exps || src == layer.ffn_up_exps || src == layer.ffn_down_exps) {
+                // The pinned cache accepts up to 32 tokens; this raw bank uses a
+                // wide, unreduced route tensor. Small cached/negative IDs fall back.
+                original_bank = ids->ne[1] == node->ne[2] && ids->ne[1] > 32;
+                break;
+            }
+        }
+    }
+    const bool eligible = (full_bank || selective_overlap) && lctx->model.arch == LLM_ARCH_QWEN4EXP &&
+            lctx->model.n_devices() == 1 && !lctx->cparams.pipeline_parallel && !lctx->cparams.training &&
+            original_bank && ids->ne[0] == 8 && qwen4_overlap_host_bank(src) &&
+            src->type == dst->type && ggml_are_same_shape(src, dst) && ggml_are_same_stride(src, dst) &&
+            !dst->view_src && dst->buffer &&
+            ggml_backend_buffer_get_type(dst->buffer) == ggml_backend_get_default_buffer_type(backend) &&
+            std::strcmp(ggml_backend_name(backend), "ROCm0") == 0;
+    if (eligible && full_bank && node->ne[2] >= 4092) {
+        using mode = qwen4_expert_overlap::mode;
+        const bool stage = qwen4_full_pipeline_requested() && lctx->cparams.n_ctx == 221184 &&
+            (lctx->cparams.n_ubatch == 4096 || lctx->cparams.n_ubatch == 8192) &&
+            ggml_backend_sched_get_buffer_size(lctx->sched.get(), backend) <= 2700*qwen4_expert_overlap::mib;
+        auto & upload = qwen4_overlap_for(lctx, backend, stage ? mode::full : mode::direct);
+        if (upload.owner == backend) {
+            // The device kernel still consumes the original router IDs.
+            if (upload.refill(src, dst, true) == 0) {
+                upload.copy_full(src, dst);
+            }
+            if (stage && upload.image) {
+                upload.submit_full(qwen4_full_successor(lctx->model, src));
+            }
+            return true;
+        }
+    }
+
+    const bool same_route = ids == st.ids && (int64_t) st.used.size() == n_expert;
+    if (!same_route) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
@@ -3237,6 +3331,25 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    qwen4_expert_overlap * pipeline = nullptr;
+    const ggml_tensor * successor = nullptr;
+    size_t staged_prefix = 0;
+    if (eligible && selective_overlap && node->ne[2] >= 1024) {
+        pipeline = &qwen4_overlap_for(lctx, backend, qwen4_expert_overlap::mode::selective);
+        if (pipeline->owner == backend && pipeline->image) {
+            staged_prefix = pipeline->refill(src, dst, same_route);
+            for (const auto & layer : lctx->model.layers) {
+                if (src == layer.ffn_gate_exps || src == layer.ffn_up_exps) {
+                    successor = same_route ? layer.ffn_down_exps :
+                        src == layer.ffn_gate_exps ? layer.ffn_up_exps : layer.ffn_gate_exps;
+                    break;
+                }
+            }
+        } else {
+            pipeline = nullptr;
+        }
     }
 
     // group consecutive experts and copy them together
@@ -3266,16 +3379,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = next*expert_size;
+        const size_t offset = std::max(next*expert_size, staged_prefix);
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        const size_t end = (last + 1)*expert_size + padding;
+        if (end > offset) {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, end - offset);
         }
 
         first = last + 1;
     }
 
+    if (pipeline && successor) {
+        pipeline->submit(successor, st.used);
+    }
     return true;
 }
 
@@ -4796,7 +4912,16 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
+    GGML_ASSERT((lid & LLAMA_DFLASH_ATTN_MIX_LAYER) == 0);
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
+    const auto & target = ctx->get_model();
+    GGML_ASSERT((lid & LLAMA_DFLASH_ATTN_MIX_LAYER) == 0);
+    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP && target.type == LLM_TYPE_35B_A3B &&
+        variant == LLAMA_DFLASH_VARIANT_DFLASH2;
+    ctx->set_embeddings_layer_inp(lid | (attn_mix ? LLAMA_DFLASH_ATTN_MIX_LAYER : 0), true);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

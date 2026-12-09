@@ -2,7 +2,10 @@
 #include "ggml.h"
 #include "topk-moe.cuh"
 
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 
 // Kernel config struct - passed by value to CUDA kernel
@@ -356,6 +359,195 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 }
 
+#if defined(GGML_USE_HIP)
+#if defined(__gfx906__)
+template <int control, int row_mask = 0xf>
+static __device__ __forceinline__ float topk_moe_max_dpp(float value) {
+    const int bits = __float_as_int(value);
+    const int other = __builtin_amdgcn_update_dpp(bits, bits, control, row_mask, 0xf, false);
+    return fmaxf(value, __int_as_float(other));
+}
+
+static __device__ __forceinline__ float topk_moe_q1_wave_max(float value) {
+    value = topk_moe_max_dpp<0x0b1>(value);  // quad_perm [1,0,3,2]
+    value = topk_moe_max_dpp<0x04e>(value);  // quad_perm [2,3,0,1]
+    value = topk_moe_max_dpp<0x141>(value);  // row_half_mirror
+    value = topk_moe_max_dpp<0x128>(value);  // row_ror:8
+    value = topk_moe_max_dpp<0x142, 0xa>(value);  // row_bcast:15 into odd rows
+    value = topk_moe_max_dpp<0x143, 0x8>(value);  // row_bcast:31 into the last row
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(value), 63));
+}
+#endif // defined(__gfx906__)
+
+// Keep the generic kernel intact for nonmatching calls and same-carrier control.
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * 64, 1)
+static __global__ void topk_moe_q12_gfx906(const float * logits, float * weights, int32_t * ids,
+                                         int32_t weights_stride, int32_t ids_stride,
+                                         float clamp_val, float norm_bias, float scale_val) {
+#if defined(__gfx906__)
+    const int row = blockIdx.x;
+    logits  += row * 256;
+    weights += row * weights_stride;
+    ids     += row * ids_stride;
+    const bool active_row = threadIdx.y == 0;
+    constexpr int warp_size = 64;
+    constexpr int experts_per_thread = 4;
+    constexpr int selected = 8;
+    const int lane = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    float wt[experts_per_thread];
+    if (active_row) {
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; ++i) {
+            wt[i] = logits[lane + i * warp_size];
+        }
+    }
+    __syncthreads();
+    if (!active_row) {
+        return;
+    }
+    softmax_warp_inplace<experts_per_thread, false>(wt, warp_size * experts_per_thread, lane);
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; ++i) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+    }
+    float wt_sum = 0.0f;
+    float output_weight = 0.0f;
+    ggml_cuda_pdl_lc();
+#pragma unroll 1
+    for (int k = 0; k < selected; ++k) {
+        float local_val = wt[0];
+        int local_group = 0;
+#pragma unroll
+        for (int i = 1; i < experts_per_thread; ++i) {
+            if (wt[i] > local_val) {
+                local_val = wt[i];
+                local_group = i;
+            }
+        }
+        const float global_max = topk_moe_q1_wave_max(local_val);
+        const uint64_t matches = __ballot(local_val == global_max);
+        const uint64_t high_bits = __ballot((local_group & 2) != 0);
+        const uint64_t low_bits = __ballot((local_group & 1) != 0);
+        const uint64_t low_half = matches & ~high_bits;
+        const uint64_t half = low_half ? low_half : matches;
+        const uint64_t low_quarter = half & ~low_bits;
+        const uint64_t winners = low_quarter ? low_quarter : half;
+        const int owner = __ffsll(static_cast<unsigned long long>(winners)) - 1;
+        const int group = (low_half == 0 ? 2 : 0) | (low_quarter == 0 ? 1 : 0);
+        const float max_val = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(local_val), owner));
+        if (lane == owner) {
+            wt[group] = -INFINITY;
+        }
+        if (lane == k) {
+            output_weight = max_val;
+        }
+        if (lane == owner) {
+            ids[k] = group * warp_size + owner;
+            wt_sum += max_val;
+        }
+    }
+    wt_sum = warp_reduce_sum<warp_size>(wt_sum);
+    wt_sum = max(wt_sum, clamp_val) + norm_bias;
+    const float inv_sum = 1.0f / wt_sum;
+    output_weight *= inv_sum;
+    if (lane < selected) {
+        weights[lane] = output_weight * scale_val;
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * 64, 1)
+static __global__ void topk_moe_q1_gfx906(const float * logits, float * weights, int32_t * ids,
+                                        float clamp_val, float norm_bias, float scale_val) {
+#if defined(__gfx906__)
+    const bool active_row = threadIdx.y == 0;
+    constexpr int warp_size = 64;
+    constexpr int experts_per_thread = 4;
+    constexpr int selected = 8;
+    const int lane = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    float wt[experts_per_thread];
+    if (active_row) {
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; ++i) {
+            wt[i] = logits[lane + i * warp_size];
+        }
+    }
+
+    // Logits may alias either output. Even inactive waves reach this barrier.
+    __syncthreads();
+    if (!active_row) {
+        return;
+    }
+
+    softmax_warp_inplace<experts_per_thread, false>(wt, warp_size * experts_per_thread, lane);
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; ++i) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+    }
+
+    float wt_sum = 0.0f;
+    float output_weight = 0.0f;
+    ggml_cuda_pdl_lc();
+#pragma unroll 1
+    for (int k = 0; k < selected; ++k) {
+        float local_val = wt[0];
+        int local_group = 0;
+#pragma unroll
+        for (int i = 1; i < experts_per_thread; ++i) {
+            if (wt[i] > local_val) {
+                local_val = wt[i];
+                local_group = i;
+            }
+        }
+
+        const float global_max = topk_moe_q1_wave_max(local_val);
+        const uint64_t matches = __ballot(local_val == global_max);
+        const uint64_t high_bits = __ballot((local_group & 2) != 0);
+        const uint64_t low_bits = __ballot((local_group & 1) != 0);
+        const uint64_t low_half = matches & ~high_bits;
+        const uint64_t half = low_half ? low_half : matches;
+        const uint64_t low_quarter = half & ~low_bits;
+        const uint64_t winners = low_quarter ? low_quarter : half;
+        const int owner = __ffsll(static_cast<unsigned long long>(winners)) - 1;
+        const int group = (low_half == 0 ? 2 : 0) | (low_quarter == 0 ? 1 : 0);
+
+        // Use the selected expert's original bits, including the sign of zero.
+        const float max_val = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(local_val), owner));
+        if (lane == owner) {
+            wt[group] = -INFINITY;
+        }
+        if (lane == k) {
+            output_weight = max_val;
+        }
+        if (lane == owner) {
+            ids[k] = group * warp_size + owner;
+            wt_sum += max_val;
+        }
+    }
+
+    wt_sum = warp_reduce_sum<warp_size>(wt_sum);
+    wt_sum = max(wt_sum, clamp_val) + norm_bias;
+    const float inv_sum = 1.0f / wt_sum;
+    output_weight *= inv_sum;
+    if (lane < selected) {
+        weights[lane] = output_weight * scale_val;
+    }
+#else
+    NO_DEVICE_CODE;
+#endif // defined(__gfx906__)
+}
+#endif // defined(GGML_USE_HIP)
+
 template<bool has_bias>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const float *               logits,
@@ -480,6 +672,64 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
+
+#if defined(GGML_USE_HIP)
+    const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (!bias && args.softmax && !config.use_sigmoid && !config.use_sqrt_softplus &&
+            config.with_norm && !config.delayed_softmax && config.n_groups == 0 && config.n_group_used == 0 &&
+            denom->op == GGML_OP_CLAMP && ggml_get_op_params_f32(denom, 1) == INFINITY &&
+            clamp_val == 0x1p-14f && config.norm_bias == 0.0f && !std::signbit(config.norm_bias) && scale_val == 1.0f &&
+            device.cc == GGML_CUDA_CC_VEGA20 && device.warp_size == 64 &&
+            n_rows == 1 && n_experts == 256 && n_expert_used == 8 &&
+            logits->ne[2] == 1 && logits->ne[3] == 1 && ggml_is_contiguous(logits) &&
+            weights->ne[0] == 1 && weights->ne[2] == 1 && weights->ne[3] == 1 && ggml_is_contiguous(weights) &&
+            ids->ne[0] == 8 && ids->ne[1] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ids->nb[0] == sizeof(int32_t) && ids->nb[1] == 256 * sizeof(int32_t)) {
+        static const bool enabled = [] {
+            const char * flag = std::getenv("MI50_QWEN4_ROUTER_TOP8");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (enabled) {
+            const auto launch_params = ggml_cuda_kernel_launch_params(
+                dim3(1, 1, 1), dim3(64, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, ctx.stream());
+            ggml_cuda_kernel_launch(topk_moe_q1_gfx906, launch_params,
+                logits_d, weights_d, ids_d, clamp_val, config.norm_bias, scale_val);
+            // A graph replay does not execute this host dispatch again.
+            static std::atomic<unsigned long long> host_launches{0};
+            const auto ordinal = 1 + host_launches.fetch_add(1, std::memory_order_relaxed);
+            if (ordinal != 0 && (ordinal & (ordinal - 1)) == 0) {
+                GGML_LOG_INFO("ggml_cuda: Qwen4 router top8 gfx906 active host_launch=%llu\n", ordinal);
+            }
+            return;
+        }
+    } else if (!bias && args.softmax && !config.use_sigmoid && !config.use_sqrt_softplus &&
+            config.with_norm && !config.delayed_softmax && config.n_groups == 0 && config.n_group_used == 0 &&
+            denom->op == GGML_OP_CLAMP && ggml_get_op_params_f32(denom, 1) == INFINITY &&
+            clamp_val == 0x1p-14f && config.norm_bias == 0.0f && !std::signbit(config.norm_bias) && scale_val == 1.0f &&
+            device.cc == GGML_CUDA_CC_VEGA20 && device.warp_size == 64 &&
+            n_rows >= 2 && n_rows <= 8 && n_experts == 256 && n_expert_used == 8 &&
+            logits->ne[2] == 1 && logits->ne[3] == 1 && ggml_is_contiguous(logits) &&
+            weights->ne[0] == 1 && weights->ne[1] == 8 && weights->ne[2] == n_rows && weights->ne[3] == 1 && ggml_is_contiguous(weights) &&
+            ids->ne[0] == 8 && ids->ne[1] == n_rows && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ids->nb[0] == sizeof(int32_t) && ids->nb[1] == 256 * sizeof(int32_t)) {
+        static const bool enabled2 = [] {
+            const char * flag = std::getenv("MI50_QWEN4_ROUTER_TOP8");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (enabled2) {
+            const auto launch_params = ggml_cuda_kernel_launch_params(
+                dim3(n_rows, 1, 1), dim3(64, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, ctx.stream());
+            ggml_cuda_kernel_launch(topk_moe_q12_gfx906, launch_params,
+                logits_d, weights_d, ids_d, 8, 256, clamp_val, config.norm_bias, scale_val);
+            static const bool logged2 = [] {
+                GGML_LOG_INFO("ggml_cuda: Qwen4 router top8 multi-row (2..8) gfx906 active\n");
+                return true;
+            }();
+            GGML_UNUSED(logged2);
+            return;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
