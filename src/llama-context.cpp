@@ -629,6 +629,9 @@ llama_context::~llama_context() {
         qwen4_overlap_release(this);
     }
 
+    // the MoE cache reads its counters from the devices
+    moe_cache.reset();
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -3259,9 +3262,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
@@ -3371,7 +3373,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e) {
+            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -3383,12 +3385,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t end = (last + 1)*expert_size + padding;
         if (end > offset) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, end - offset);
+            const size_t size = end - offset;
+            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
         }
 
         first = last + 1;
     }
 
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
+    }
     if (pipeline && successor) {
         pipeline->submit(successor, st.used);
     }
