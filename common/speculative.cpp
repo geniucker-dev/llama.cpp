@@ -1952,24 +1952,73 @@ static int32_t qwen4_mtp_tail_max() {
     return val;
 }
 
+static void qwen4_mtp_trim_all(llama_context * ctx_dft, int64_t target_keep) {
+    auto * mem = llama_get_memory(ctx_dft);
+    if (!mem) {
+        return;
+    }
+    const int64_t n_seq_max = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_dft));
+    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max; ++s) {
+        const llama_pos smin = llama_memory_seq_pos_min(mem, s);
+        const llama_pos smax = llama_memory_seq_pos_max(mem, s);
+        if (smin >= 0 && smax >= 0 && (int64_t) (smax - smin + 1) > target_keep) {
+            const llama_pos cut = (llama_pos) std::max<int64_t>((int64_t) smin + 1, (int64_t) smax - target_keep);
+            llama_memory_seq_rm(mem, s, -1, cut);
+        }
+    }
+}
+
 static void qwen4_mtp_ensure_kv_room(llama_context * ctx_dft, llama_seq_id seq_id, int32_t add_tokens, llama_pos next_pos_max) {
     auto * mem = llama_get_memory(ctx_dft);
     if (!mem) {
         return;
     }
-    const int32_t n_ctx_d = (int32_t) llama_n_ctx(ctx_dft);
+    const int64_t n_ctx_d   = (int64_t) llama_n_ctx(ctx_dft);
+    const int64_t n_seq_max = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_dft));
+    const int64_t per_seq   = std::max<int64_t>(1024, n_ctx_d / n_seq_max);
+    const int64_t keep      = std::max<int64_t>(1024, per_seq / 2);
+
     const llama_pos pmin = llama_memory_seq_pos_min(mem, seq_id);
     const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
-    if (pmin < 0 || pmax < 0) {
-        return;
+    if (pmin >= 0 && pmax >= 0) {
+        const int64_t high = (int64_t) std::max(pmax, next_pos_max);
+        const int64_t span = high - (int64_t) pmin + 1 + add_tokens;
+        if (span >= per_seq - 128) {
+            const int64_t target_keep = std::max<int64_t>(512, std::min(keep, per_seq - add_tokens - 256));
+            const llama_pos cut = (llama_pos) std::max<int64_t>((int64_t) pmin + 1, high - target_keep);
+            llama_memory_seq_rm(mem, seq_id, -1, cut);
+        }
     }
-    const int64_t high = (int64_t) std::max(pmax, next_pos_max);
-    const int64_t span = high - (int64_t) pmin + 1 + add_tokens;
-    if (span >= (int64_t) n_ctx_d - 64) {
-        const int64_t keep = std::max<int64_t>(1024, (int64_t) n_ctx_d / 2);
-        const llama_pos cut = (llama_pos) std::max<int64_t>((int64_t) pmin + 1, high - keep);
-        llama_memory_seq_rm(mem, seq_id, -1, cut);
+
+    int64_t total_used = 0;
+    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max; ++s) {
+        const llama_pos smin = llama_memory_seq_pos_min(mem, s);
+        const llama_pos smax = llama_memory_seq_pos_max(mem, s);
+        if (smin >= 0 && smax >= 0) {
+            total_used += (int64_t) (smax - smin + 1);
+        }
     }
+    if (total_used + add_tokens >= n_ctx_d - 256) {
+        const int64_t shrink = std::max<int64_t>(512, std::min(keep, (n_ctx_d - add_tokens - 512) / n_seq_max));
+        qwen4_mtp_trim_all(ctx_dft, shrink);
+    }
+}
+
+static int32_t qwen4_mtp_decode_with_retry(llama_context * ctx_dft, struct llama_batch_ext * batch_raw) {
+    int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_raw);
+    if (rc == 1) {
+        // Recover from unified draft KV fragmentation/pressure without failing the user request
+        qwen4_mtp_trim_all(ctx_dft, 1024);
+        rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_raw);
+    }
+    if (rc == 1) {
+        auto * mem = llama_get_memory(ctx_dft);
+        if (mem) {
+            llama_memory_clear(mem, false);
+        }
+        rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_raw);
+    }
+    return rc;
 }
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -2192,7 +2241,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int k_start = 0;
             if (qwen4_mtp_tail_only_enabled() && n_tokens > 8) {
                 const int32_t n_ctx_d = (int32_t) llama_n_ctx(ctx_dft);
-                const int32_t max_tail = std::min(qwen4_mtp_tail_max(), std::max(128, n_ctx_d - 1024));
+                const int32_t n_seq_d = std::max<int32_t>(1, (int32_t) llama_n_seq_max(ctx_dft));
+                const int32_t per_seq = std::max<int32_t>(1024, n_ctx_d / n_seq_d);
+                const int32_t max_tail = std::min(qwen4_mtp_tail_max(), std::max(128, per_seq - 1024));
                 if (n_tokens > max_tail) {
                     k_start = n_tokens - max_tail;
                 }
@@ -2256,7 +2307,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                const int32_t rc = qwen4_mtp_decode_with_retry(ctx_dft, batch.get());
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2388,7 +2439,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            int ret = qwen4_mtp_decode_with_retry(ctx_dft, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
