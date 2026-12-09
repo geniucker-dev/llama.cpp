@@ -703,8 +703,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false> // D == head size
-__launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_tile_get_occupancy(DKQ, DV, ncols1*ncols2))
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false, int k_stage = 0, int min_waves = 0> // D == head size
+__launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2),
+    min_waves ? min_waves : ggml_cuda_fattn_tile_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
         const char   * K_ptr,
@@ -780,7 +781,9 @@ static __global__ void flash_attn_tile(
     constexpr int warp_size = 32;
     constexpr int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols1*ncols2) / warp_size;
     constexpr int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols1*ncols2);
-    constexpr int nbatch_K  = ggml_cuda_fattn_tile_get_nbatch_K (DKQ, DV, ncols1*ncols2);
+    constexpr int nbatch_K  = k_stage ? k_stage : ggml_cuda_fattn_tile_get_nbatch_K(DKQ, DV, ncols1*ncols2);
+    static_assert(k_stage == 0 || (use_sparse && DKQ == 256 && DV == 256 && ncols1 == 1 && ncols2 == 8 && k_stage == 64),
+                  "bad sparse K stage");
 
     // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1107,7 +1110,36 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols2, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols2, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
-            launch_fattn<DV, 1, ncols2, T_K, T_V>
+            if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8 && !use_logit_softcap &&
+                          type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+                static const bool narrow_k = [] {
+                    const char * value = getenv("GGML_CUDA_QWEN4_FA_K64");
+                    return value && strcmp(value, "1") == 0;
+                }();
+                static const bool relax_bounds = [] {
+                    const char * value = getenv("GGML_CUDA_QWEN4_FA_MIN_WAVES_1");
+                    return value && strcmp(value, "1") == 0;
+                }();
+                if ((narrow_k || (relax_bounds && dst->src[2]->ne[2] == 2)) &&
+                        cc == GGML_CUDA_CC_VEGA20 && Q->ne[1] >= 64 && Q->ne[2] == 16 && Q->ne[3] == 1 &&
+                        dst->src[1]->ne[2] == 2 && dst->src[1]->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0 &&
+                        ggml_get_op_params_i32(dst, 4) == 2051) {
+                    const fattn_kernel_t kernel = narrow_k
+                        ? flash_attn_tile<DKQ, DV, 1, ncols2, false, false, type_K, type_V, false, true, 64>
+                        : flash_attn_tile<DKQ, DV, 1, ncols2, false, false, type_K, type_V, false, true, 0, 1>;
+                    if (!narrow_k) {
+                        static const bool logged = [] {
+                            GGML_LOG_INFO("ggml_cuda: Qwen4 sparse TILE min_waves=1 active\n");
+                            return true;
+                        }();
+                        GGML_UNUSED(logged);
+                    }
+                    qwen4_launch_fattn_selected<DV, 1, ncols2, T_K, T_V>(ctx, dst, kernel, nwarps, nbytes_shared, nbatch_fa,
+                        true, true, false, true, warp_size, false, fattn_kernel);
+                    return;
+                }
+            }
+            qwen4_launch_fattn_selected<DV, 1, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
             return;
         }
@@ -1122,7 +1154,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+            qwen4_launch_fattn_selected<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
             return;
         }
@@ -1137,7 +1169,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+            qwen4_launch_fattn_selected<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
             return;
         }
@@ -1149,7 +1181,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+            qwen4_launch_fattn_selected<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
             return;
         }
@@ -1161,7 +1193,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+            qwen4_launch_fattn_selected<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
             return;
         }
@@ -1173,7 +1205,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+            qwen4_launch_fattn_selected<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
             return;
         }
@@ -1184,7 +1216,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
         const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
         const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
         fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
-        launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+        qwen4_launch_fattn_selected<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
             (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
         return;
     }

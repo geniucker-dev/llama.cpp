@@ -1051,8 +1051,15 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+#include "qsa-selected.cuh"
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+
+#ifdef GGML_USE_HIP
+void ggml_cuda_flash_attn_ext_qsa_parallel_compact_mask(
+        const ggml_tensor * mask, ggml_cuda_pool_alloc<int> & indices, int n_kv_max, cudaStream_t stream);
+#endif // GGML_USE_HIP
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1306,11 +1313,12 @@ static __global__ void flash_attn_combine_results(
 }
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
-void launch_fattn(
+void qwen4_launch_fattn_selected(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
+    const fattn_kernel_t occupancy_reference = nullptr, [[maybe_unused]] const bool qsa_parallel_compact = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1458,6 +1466,11 @@ void launch_fattn(
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
 
+    const ggml_tensor * selected = use_sparse ? dst->src[8] : nullptr;
+    if (selected) {
+        GGML_ASSERT(ncols1 == 1 && qwen4_fa_selected_valid(dst));
+    }
+
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     if (use_sparse) {
@@ -1466,10 +1479,19 @@ void launch_fattn(
         GGML_ASSERT(n_kv_max_query > 0);
         n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
 
-        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
-
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        if (!selected) {
+            const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+#ifdef GGML_USE_HIP
+            if (qsa_parallel_compact) {
+                GGML_ASSERT(n_lists == 1 && Q->ne[1] == 1 && ncols1 == 1);
+                ggml_cuda_flash_attn_ext_qsa_parallel_compact_mask(mask, KV_max, n_kv_max, main_stream);
+            } else
+#endif // GGML_USE_HIP
+            {
+                KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+                ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+            }
+        }
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
@@ -1503,7 +1525,9 @@ void launch_fattn(
 
     const dim3 block_dim(warp_size, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    // The reference preserves split boundaries when only the K staging width changes.
+    const fattn_kernel_t occupancy_kernel = occupancy_reference ? occupancy_reference : fattn_kernel;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, occupancy_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 
@@ -1623,7 +1647,7 @@ void launch_fattn(
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        selected ? static_cast<const int32_t *>(selected->data) : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -1633,7 +1657,7 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask && !selected ? int32_t(mask->nb[1] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,

@@ -332,7 +332,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool compact = false>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -481,7 +481,14 @@ static __global__ void lightning_indexer_kernel_tile(
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            float bias;
+            if constexpr (compact) {
+                const int32_t * bounds = (const int32_t *) m_base;
+                bias = i_kv >= bounds[0] && i_kv < bounds[1] ? 0.0f : -INFINITY;
+            } else {
+                bias = __half2float(m_base[i_kv]);
+            }
+            dst_base[i_kv] = score[j] + bias;
         }
     }
 }
@@ -501,6 +508,91 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
+#if defined(GGML_USE_HIP)
+static constexpr int qwen4_pool_score_keys_per_group = 8;
+static constexpr int qwen4_pool_score_groups = 8;
+static constexpr int qwen4_pool_score_keys_per_block = qwen4_pool_score_keys_per_group * qwen4_pool_score_groups;
+
+static __global__ void lightning_indexer_qwen4_fused_pool_score(
+        const float4 * __restrict__ q, const char * __restrict__ k, const int32_t * __restrict__ cells,
+        const half * __restrict__ mask, float * __restrict__ dst, int n_pool, int n_cells, size_t cell_stride, float weight) {
+    constexpr int lanes = 32;
+    constexpr int heads = 4;
+    constexpr int keys = qwen4_pool_score_keys_per_group;
+    const int lane = threadIdx.x;
+    const int group = threadIdx.y;
+    const int tid = group * lanes + lane;
+    const int block_first = int(blockIdx.x) * qwen4_pool_score_keys_per_block;
+    const int group_first = block_first + group * keys;
+
+    __shared__ float4 shared_q[heads][lanes];
+    __shared__ float shared_scores[qwen4_pool_score_keys_per_block];
+    if (tid < heads * lanes) {
+        shared_q[tid / lanes][tid % lanes] = q[tid];
+    }
+
+    float4 values[keys];
+#pragma unroll
+    for (int j = 0; j < keys; ++j) {
+        const int pool = group_first + j;
+        const int cell = pool < n_pool ? cells[pool] : -1;
+        if (cell >= 0 && cell < n_cells) {
+            dequantize_V_q8_0<float, 4>(k + size_t(cell) * cell_stride, &values[j], lane * 4);
+        } else {
+            values[j] = make_float4(0, 0, 0, 0);
+        }
+    }
+
+    __syncthreads();
+
+    float scores[keys] = {};
+#pragma unroll
+    for (int h = 0; h < heads; ++h) {
+        const float4 query = shared_q[h][lane];
+#pragma unroll
+        for (int j = 0; j < keys; ++j) {
+            float dot = 0.0f;
+            ggml_cuda_mad(dot, query.x, values[j].x);
+            ggml_cuda_mad(dot, query.y, values[j].y);
+            ggml_cuda_mad(dot, query.z, values[j].z);
+            ggml_cuda_mad(dot, query.w, values[j].w);
+            const float sum = warp_reduce_sum<lanes, true>(dot);
+            if (lane == 0) {
+                scores[j] += (sum > 0.0f ? sum : 0.0f) * weight;
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < keys; ++j) {
+            shared_scores[group * keys + j] = scores[j];
+        }
+    }
+    __syncthreads();
+
+    const int pool = block_first + tid;
+    if (tid < qwen4_pool_score_keys_per_block && pool < n_pool) {
+        dst[pool] = shared_scores[tid] + __half2float(mask[pool]);
+    }
+}
+
+void ggml_cuda_qwen4_pool_score(ggml_backend_cuda_context & ctx, const ggml_tensor * pooled,
+        const ggml_tensor * cells, float weight, ggml_tensor * score) {
+    const auto * query = static_cast<const float4 *>(score->src[0]->data);
+    const auto * raw = static_cast<const char *>(pooled->data);
+    const auto * indices = static_cast<const int32_t *>(cells->data);
+    const auto * mask = static_cast<const half *>(score->src[3]->data);
+    const int n_pool = cells->ne[0];
+    const int n_cells = pooled->ne[1];
+    const dim3 blocks((n_pool + qwen4_pool_score_keys_per_block - 1) / qwen4_pool_score_keys_per_block);
+    const dim3 threads(32, qwen4_pool_score_groups);
+    const ggml_cuda_kernel_launch_params params = {blocks, threads, 0, ctx.stream()};
+    ggml_cuda_kernel_launch(lightning_indexer_qwen4_fused_pool_score, params,
+            query, raw, indices, mask, static_cast<float *>(score->data), n_pool, n_cells, pooled->nb[1], weight);
+}
+#endif
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -510,7 +602,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -668,6 +760,19 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int num_batch_blocks = (n_batch + LIGHTNING_INDEXER_TILE_TOKENS - 1) / LIGHTNING_INDEXER_TILE_TOKENS;
         dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
+        if (m->type == GGML_TYPE_I32) {
+            GGML_ASSERT(k->type == GGML_TYPE_F32 && n_stream == 1 && m->ne[0] == 2 && m->nb[1] == 8);
+            static const bool logged = [] {
+                GGML_LOG_INFO("ggml_cuda: Qwen4 packed pool bounds active\n");
+                return true;
+            }();
+            GGML_UNUSED(logged);
+            lightning_indexer_kernel_tile<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_F32, true>
+                <<<grid, block, 0, ctx.stream()>>>(q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                    nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3,
+                    nbm1, nbm2, nbm3, nem3);
+            return;
+        }
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q4_0)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q4_1)
@@ -720,6 +825,11 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
 
+    if (m->type == GGML_TYPE_I32 && (ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_VEGA20 ||
+            neq1 != 4 || neq2 < 8 || neq3 != 1 || k->type != GGML_TYPE_F32 ||
+            nem0 != 2 || nem1 != neq2 || nbm0 != 4 || nbm1 != 8)) {
+        return false;
+    }
     if (neq0 != 128) {
         return false;
     }
@@ -753,4 +863,9 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         default:
             return false;
     }
+}
+
+extern "C" {
+GGML_BACKEND_API void ggml_hip_qwen4_pool_bounds_v1();
+void ggml_hip_qwen4_pool_bounds_v1() {}
 }

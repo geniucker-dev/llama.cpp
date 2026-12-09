@@ -2,8 +2,78 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "dense-planar-q4.cuh"
+#include "dense-output-planar.cuh"
+#include "dense-qple-planar.cuh"
 
 #include <cstdint>
+#include <type_traits>
+
+#ifdef GGML_USE_HIP
+template <ggml_type type>
+static __global__ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, 64, false, GGML_PREC_Q8), 2)
+void mul_mat_q_gfx906_routed_fine_tail(mmq_args args) {
+#if defined(__gfx906__)
+    constexpr int J = 64;
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, false, GGML_PREC_Q8);
+
+    const auto tile = args.tile_spec[blockIdx.y];
+    const int live = tile.col_high - tile.col_low;
+    if (live == 0) {
+        return;
+    }
+
+    extern __shared__ int ids[];
+    if (threadIdx.y == 0 && threadIdx.x < live) {
+        ids[threadIdx.x] = args.ids_dst[tile.col_low + threadIdx.x];
+    }
+    // The barrier before the first dot product also publishes the output IDs.
+    const int row = blockIdx.x * I;
+    const int offset_x = tile.expert * args.stride_channel_x + row * args.stride_row_x;
+    const int * y = args.y + size_t(tile.col_low) * (sizeof(block_q8_1_mmq)/sizeof(int));
+    auto process = [&](auto cols) {
+        mul_mat_q_process_tile<type, J, false, false, GGML_PREC_Q8, false, decltype(cols)::value>(
+            args.x, nullptr, offset_x, y, ids, args.dst + row, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0,
+            nullptr, nullptr, args.stride_row_x, args.ncols_y, args.nrows_dst, I - 1, live, 0, args.ncols_x/QK_K);
+    };
+
+    switch ((live - 1)/8) {
+        case 0: process(std::integral_constant<int, 8>{}); break;
+        case 1: process(std::integral_constant<int, 16>{}); break;
+        case 2: process(std::integral_constant<int, 24>{}); break;
+        case 3: process(std::integral_constant<int, 32>{}); break;
+        case 4: process(std::integral_constant<int, 40>{}); break;
+        case 5: process(std::integral_constant<int, 48>{}); break;
+        case 6: process(std::integral_constant<int, 56>{}); break;
+        default: process(std::integral_constant<int, 64>{}); break;
+    }
+#else
+    GGML_UNUSED(args);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <ggml_type type>
+static void launch_gfx906_routed_fine_tail(const mmq_args & args, const ggml_cuda_mmq_config & config, cudaStream_t stream) {
+    static const bool trace = [] {
+        const char * value = getenv("MI50_QWEN4_MMQ_TRACE");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (trace) {
+        static const bool marked = [&] {
+            GGML_LOG_INFO("gfx906 routed fine tail: weight=%s activation=q8_1 I=%d J=%d threads=%d\n",
+                ggml_type_name(type), config.I, config.J, config.nthreads);
+            return true;
+        }();
+        GGML_UNUSED(marked);
+    }
+    const dim3 grid(args.nrows_x / config.I, args.ntj);
+    const dim3 block(64, config.nthreads / 64);
+    const size_t shared = mmq_get_nbytes_shared(config, GGML_CUDA_CC_VEGA20);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_gfx906_routed_fine_tail<type>), shared);
+    mul_mat_q_gfx906_routed_fine_tail<type><<<grid, block, shared, stream>>>(args);
+}
+#endif // GGML_USE_HIP
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -312,6 +382,23 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
+#if defined(GGML_USE_HIP)
+        if (!fusion && !fallback && J_best == dense_planar_q4::j && prec_src1 == GGML_PREC_Q8 &&
+                dense_planar_q4::enabled(src0, src1, dst, id)) {
+            dense_planar_q4::launch(ctx, args, stream);
+            return;
+        }
+        if (!fusion && !fallback && J_best == dense_output_planar_q4::j && prec_src1 == GGML_PREC_Q8 &&
+                dense_output_planar_q4::enabled(src0, src1, dst, id)) {
+            dense_output_planar_q4::launch(ctx, args, stream);
+            return;
+        }
+        if (!fusion && !fallback && J_best == dense_qple_planar_q4::j && prec_src1 == GGML_PREC_Q8 &&
+                dense_qple_planar_q4::enabled(src0, src1, dst, id)) {
+            dense_qple_planar_q4::launch(ctx, args, stream);
+            return;
+        }
+#endif
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -394,6 +481,29 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
+#ifdef GGML_USE_HIP
+    if (cc == GGML_CUDA_CC_VEGA20 && J_best == 64 && !fallback && !fusion && ne12 >= 1024 &&
+            ne03 == 1 && ne13 == 1 && s2 == n_expert_used*s1 && prec_src1 == GGML_PREC_Q8 &&
+            (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K)) {
+        static const bool enabled = [] {
+            const char * value = getenv("MI50_QWEN4_MMQ_FINE_TAIL");
+            return value && strcmp(value, "1") == 0;
+        }();
+        if (enabled) {
+            const auto config = ggml_cuda_mmq_get_config(src0->type, J_best, false, cc, prec_src1);
+            // This many tiles also selects the original full-K tiled path.
+            const int min_tiles = 2 * ggml_cuda_info().devices[id].nsm * config.occupancy;
+            if (ne01 % config.I == 0 && ntj <= 65535 && ne01/config.I * ntj >= min_tiles) {
+                if (src0->type == GGML_TYPE_Q4_K) {
+                    launch_gfx906_routed_fine_tail<GGML_TYPE_Q4_K>(args, config, stream);
+                } else {
+                    launch_gfx906_routed_fine_tail<GGML_TYPE_Q6_K>(args, config, stream);
+                }
+                return;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 

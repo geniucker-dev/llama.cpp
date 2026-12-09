@@ -447,6 +447,92 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
+#if defined(GGML_USE_HIP)
+static constexpr int hc_up_rows = 8192;
+static constexpr int hc_up_cols = 256;
+static constexpr int hc_up_wave = 64;
+static constexpr int hc_up_rows_per_block = 4;
+
+static __global__ void mmvf_qwen4_hc_up_wave(
+        const nv_bfloat16 * __restrict__ weights, const float * __restrict__ input, float * __restrict__ dst) {
+    const int lane = threadIdx.x % hc_up_wave;
+    const int row = blockIdx.x * hc_up_rows_per_block + threadIdx.x / hc_up_wave;
+    const int * weight_pairs = reinterpret_cast<const int *>(weights) + row * (hc_up_cols / 2);
+    const float2 * input_pairs = reinterpret_cast<const float2 *>(input);
+    float sum[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int col = half * hc_up_wave + lane;
+        const int packed = weight_pairs[col];
+        const float2 activation = input_pairs[col];
+        const nv_bfloat16 * w = reinterpret_cast<const nv_bfloat16 *>(&packed);
+        ggml_cuda_mad(sum[half], ggml_cuda_cast<float>(w[0]), activation.x);
+        ggml_cuda_mad(sum[half], ggml_cuda_cast<float>(w[1]), activation.y);
+    }
+
+    const float low = warp_reduce_sum<hc_up_wave, true>(sum[0]);
+    const float high = warp_reduce_sum<hc_up_wave>(sum[1]);
+    // Recreate the original LDS contents and tree, including the zero lanes.
+    const float partial = lane == 0 ? low : (lane == 1 ? high : 0.0f);
+    const float value = warp_reduce_sum<hc_up_wave, true>(partial);
+    if (lane == 0) {
+        dst[row] = value;
+    }
+}
+
+// Qwen4 HC down/inject. Keep the 128-lane dot partition and its two wave64 reductions.
+static __global__ void mmvf_qwen4_hc_down_pipeline(const nv_bfloat16 * weights, const float * input, float * dst) {
+    constexpr int threads = 128;
+    constexpr int wave = 64;
+    constexpr int pairs = 8192 / 2;
+    constexpr int depth = 8;
+    const int tid = threadIdx.x;
+    const int * row = reinterpret_cast<const int *>(weights) + blockIdx.x * pairs;
+    const float2 * input_pairs = reinterpret_cast<const float2 *>(input);
+    extern __shared__ char data_mmv[];
+    float * partials = reinterpret_cast<float *>(data_mmv);
+
+    ggml_cuda_pdl_sync();
+    if (tid < wave) {
+        partials[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int start = 0; start < pairs; start += depth * threads) {
+        int weight_pair[depth];
+        float2 activation[depth];
+#pragma unroll
+        for (int i = 0; i < depth; ++i) {
+            const int col = start + i * threads + tid;
+            weight_pair[i] = row[col];
+            activation[i] = input_pairs[col];
+        }
+#pragma unroll
+        for (int i = 0; i < depth; ++i) {
+            const nv_bfloat16 * w = reinterpret_cast<const nv_bfloat16 *>(&weight_pair[i]);
+            ggml_cuda_mad(sum, ggml_cuda_cast<float>(w[0]), activation[i].x);
+            ggml_cuda_mad(sum, ggml_cuda_cast<float>(w[1]), activation[i].y);
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+    sum = warp_reduce_sum<wave, true>(sum);
+    if (tid % wave == 0) {
+        partials[tid / wave] = sum;
+    }
+    __syncthreads();
+    if (tid < wave) {
+        sum = warp_reduce_sum<wave, true>(partials[tid]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        dst[blockIdx.x] = sum;
+    }
+}
+#endif
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -471,6 +557,38 @@ static void mul_mat_vec_f_switch_fusion(
     }
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> && std::is_same_v<type_acc, float> &&
+                  ncols_dst == 1 && block_size == 128 && !is_multi_token_id) {
+        static const bool hc_up = [] {
+            const char * v = std::getenv("GGML_CUDA_QWEN4_HC_UP_WAVE");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        if (hc_up && !ids && ncols == hc_up_cols / 2 && stride_row == hc_up_cols &&
+                stride_col_y == hc_up_cols / 2 && stride_col_dst == hc_up_rows &&
+                block_nums.x == hc_up_rows && block_nums.y == 1 && block_nums.z == 1 &&
+                uintptr_t(x) % alignof(int) == 0 && uintptr_t(y) % alignof(float2) == 0 &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VEGA20) {
+            static_assert(hc_up_rows % hc_up_rows_per_block == 0);
+            const ggml_cuda_kernel_launch_params hc_up_launch = {
+                dim3(hc_up_rows / hc_up_rows_per_block), dim3(hc_up_wave * hc_up_rows_per_block), 0, stream};
+            ggml_cuda_kernel_launch(mmvf_qwen4_hc_up_wave, hc_up_launch, x, y, dst);
+            return;
+        }
+
+        static const bool pipeline = [] {
+            const char * v = std::getenv("GGML_CUDA_QWEN4_HC_PIPELINE");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        // This switch receives ncols in pairs. Multiple channels/samples and routed/fused operations use the generic path.
+        if (pipeline && !ids && ncols == 4096 && stride_row == 8192 && block_nums.x == 260 &&
+                block_nums.y == 1 && block_nums.z == 1 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VEGA20) {
+            ggml_cuda_kernel_launch(mmvf_qwen4_hc_down_pipeline, launch_params, x, y, dst);
+            return;
+        }
+    }
+#endif
 
     ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y>, launch_params,
         x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,

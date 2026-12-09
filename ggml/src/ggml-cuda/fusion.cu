@@ -5,6 +5,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -1952,6 +1953,128 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_match_qwen4_hc_post_gate(
+        ggml_backend_cuda_context * ctx, const ggml_cgraph * graph, int i) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("GGML_CUDA_QWEN4_HC_POST_GATE");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    const int out = i + 2;
+    if (!enabled || out >= graph->n_nodes || graph->nodes[out]->op != GGML_OP_DSV4_HC_POST ||
+            ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_VEGA20) {
+        return false;
+    }
+
+    const ggml_op ops[] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    if (!ggml_can_fuse_subgraph(graph, i, 3, ops, &out, 1) ||
+            !ggml_check_edges(graph, i, {{1, 0, 0}, {2, 2, 1}})) {
+        return false;
+    }
+
+    const ggml_tensor * sigmoid = graph->nodes[i];
+    const ggml_tensor * scale   = graph->nodes[i + 1];
+    const ggml_tensor * dst     = graph->nodes[out];
+    const ggml_tensor * gate    = sigmoid->src[0];
+    const ggml_tensor * x       = dst->src[0];
+    const ggml_tensor * res     = dst->src[1];
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+            ggml_get_op_params_f32(scale, 0) != 2.0f || ggml_get_op_params_f32(scale, 1) != 0.0f ||
+            dst->src[3] != nullptr || dst->ne[0] != 2048 || dst->ne[1] != 4 ||
+            dst->ne[2] != 1 || dst->ne[3] != 1 || x->ne[0] != 2048 || !ggml_is_vector(x) ||
+            !ggml_are_same_shape(res, dst) || gate->ne[0] != 4 || !ggml_is_vector(gate) ||
+            !ggml_are_same_shape(gate, sigmoid) || !ggml_are_same_shape(gate, scale)) {
+        return false;
+    }
+    for (const ggml_tensor * tensor : { gate, sigmoid, scale, x, res, dst }) {
+        if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int ggml_cuda_try_fuse_qwen4_hc_post_gate(
+        ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
+    if (!ggml_cuda_match_qwen4_hc_post_gate(ctx, graph, i) ||
+            !ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * sigmoid = graph->nodes[i];
+    ggml_tensor * dst = graph->nodes[i + 2];
+    if (!dst->data) {
+        return 0;
+    }
+
+    // Include leaf tensors and views when checking the actual reads of the fused kernel.
+    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst->data);
+    for (const ggml_tensor * input : { sigmoid->src[0], dst->src[0], dst->src[1] }) {
+        const uintptr_t src_addr = reinterpret_cast<uintptr_t>(input->data);
+        if (!src_addr || (src_addr <= dst_addr ? dst_addr - src_addr < ggml_nbytes(input)
+                                              : src_addr - dst_addr < ggml_nbytes(dst))) {
+            return 0;
+        }
+    }
+    ggml_cuda_op_dsv4_hc_post(*ctx, dst, sigmoid, graph->nodes[i + 1]);
+    static const bool reported = [] {
+        GGML_LOG_INFO("ggml_cuda: using fused Qwen4 HC post gate\n");
+        return true;
+    }();
+    GGML_UNUSED(reported);
+    return 2;
+}
+
+static int ggml_cuda_try_fuse_qwen4_pool_score(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * graph, int i) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("GGML_CUDA_QWEN4_POOL_SCORE");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    const int out = i + 3;
+    if (!enabled || out >= graph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty() ||
+            ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_VEGA20) {
+        return 0;
+    }
+    const ggml_tensor * gather = graph->nodes[i];
+    const ggml_tensor * reshape = graph->nodes[i + 1];
+    const ggml_tensor * weight = graph->nodes[i + 2];
+    ggml_tensor * score = graph->nodes[out];
+    const ggml_op ops[] = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER };
+    if (!ggml_can_fuse_subgraph(graph, i, 4, ops, &out, 1) ||
+            reshape->src[0] != gather || score->src[1] != reshape || score->src[2] != weight) {
+        return 0;
+    }
+
+    const ggml_tensor * raw = gather->src[0];
+    const ggml_tensor * cells = gather->src[1];
+    const ggml_tensor * q = score->src[0];
+    const ggml_tensor * mask = score->src[3];
+    if (raw->type != GGML_TYPE_Q8_0 || raw->ne[0] != 128 || !ggml_is_matrix(raw) ||
+            raw->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, 256) ||
+            raw->view_src == nullptr || raw->view_offs != ggml_row_size(GGML_TYPE_Q8_0, 128) ||
+            cells->type != GGML_TYPE_I32 || !ggml_is_vector(cells) || cells->ne[0] < 1 ||
+            !ggml_is_contiguous(cells) || cells->ne[0] > INT32_MAX || raw->ne[1] > INT32_MAX ||
+            q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[1] != 4 || !ggml_is_matrix(q) ||
+            !ggml_is_contiguous(q) || uintptr_t(q->data) % alignof(float4) != 0 ||
+            mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) ||
+            !ggml_is_contiguous(score) || !ggml_cuda_check_fusion_memory_ranges(graph, i, 4, &out, 1)) {
+        return 0;
+    }
+    for (const ggml_tensor * input : { raw, cells, q, mask }) {
+        if (ggml_cuda_tensors_overlap(input, score)) {
+            return 0;
+        }
+    }
+
+    ggml_cuda_qwen4_pool_score(*cuda_ctx, raw, cells, ggml_get_op_params_f32(weight, 0), score);
+    static const bool reported = [] {
+        GGML_LOG_INFO("ggml_cuda: using fused Qwen4 pooled-key score\n");
+        return true;
+    }();
+    GGML_UNUSED(reported);
+    return 3;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -1959,6 +2082,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+#if defined(GGML_USE_HIP)
+    if (node->op == GGML_OP_GET_ROWS) {
+        if (int n = ggml_cuda_try_fuse_qwen4_pool_score(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+#endif
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
@@ -2469,6 +2600,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+#if defined(GGML_USE_HIP)
+    if (const int n = ggml_cuda_try_fuse_qwen4_hc_post_gate(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+#endif
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
@@ -2518,6 +2655,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+#if defined(GGML_USE_HIP)
+        if (ggml_cuda_match_qwen4_hc_post_gate(cuda_ctx, cgraph, i)) {
+            // The fused HC post reads the inject view in place of the materialized gate.
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);
+            i += 2;
+            continue;
+        }
+#endif
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

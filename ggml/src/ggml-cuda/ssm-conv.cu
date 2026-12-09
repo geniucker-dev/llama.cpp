@@ -2,6 +2,11 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#ifdef GGML_USE_HIP
+#include "prepare.cuh"
+#include "token-service-contract.h"
+#endif
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
@@ -159,7 +164,144 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
+#ifdef GGML_USE_HIP
+extern "C" {
+GGML_BACKEND_API void ggml_hip_qwen4_ple_conv_v1();
+void ggml_hip_qwen4_ple_conv_v1() {}
+}
+
+template <bool apply_silu>
+static __global__ void qwen4_ple_conv_dilated(
+        const float * __restrict__ src, const float * __restrict__ weight, float * __restrict__ dst,
+        int tokens, size_t src_channel_stride, size_t src_seq_stride, size_t dst_token_stride, size_t dst_seq_stride) {
+    constexpr int tile = 32;
+    constexpr int threads = 256;
+    __shared__ float sums[tile][tile + 1];
+
+    const int token_base = blockIdx.x*tile;
+    const int channel_base = blockIdx.y*tile;
+    src += blockIdx.z*src_seq_stride;
+    dst += blockIdx.z*dst_seq_stride;
+
+    for (int idx = threadIdx.x; idx < tile*tile; idx += threads) {
+        const int channel = channel_base + idx/tile;
+        const int token = token_base + idx%tile;
+        if (token < tokens) {
+            const float * tap = src + channel*src_channel_stride + token;
+            const float * w = weight + channel*4;
+            const float s0 = fmaf(tap[0], w[0], 0.0f);
+            const float s1 = fmaf(tap[3], w[1], s0);
+            const float s2 = fmaf(tap[6], w[2], s1);
+            const float s3 = fmaf(tap[9], w[3], s2);
+            sums[idx/tile][idx%tile] = s3;
+        }
+    }
+
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < tile*tile; idx += threads) {
+        const int token = token_base + idx/tile;
+        if (token < tokens) {
+            const float sum = sums[idx%tile][idx/tile];
+            dst[token*dst_token_stride + channel_base + idx%tile] = apply_silu ? ggml_cuda_op_silu_single(sum) : sum;
+        }
+    }
+}
+extern "C" {
+GGML_BACKEND_API void ggml_hip_qwen4_gdn_conv_v1();
+void ggml_hip_qwen4_gdn_conv_v1() {}
+}
+
+template <bool apply_silu>
+static __global__ void qwen4_gdn_conv_direct(
+        const float * __restrict__ past, const float * __restrict__ qkv, const float * __restrict__ weight,
+        float * __restrict__ dst, int tokens, size_t qkv_stride, size_t dst_stride) {
+    constexpr int token_block = 16;
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    const int first = blockIdx.y * token_block;
+    const int last = min(first + token_block, tokens);
+    const float4 w = reinterpret_cast<const float4 *>(weight)[channel];
+    const auto load = [&](int t) {
+        return t < 0 ? past[channel*3 + t + 3] : qkv[t*qkv_stride + channel];
+    };
+
+    float x0 = load(first - 3);
+    float x1 = load(first - 2);
+    float x2 = load(first - 1);
+    for (int t = first; t < last; ++t) {
+        const float x3 = qkv[t*qkv_stride + channel];
+        float sum = fmaf(x0, w.x, 0.0f);
+        sum = fmaf(x1, w.y, sum);
+        sum = fmaf(x2, w.z, sum);
+        sum = fmaf(x3, w.w, sum);
+        sum += 0.0f;
+        dst[t*dst_stride + channel] = apply_silu ? ggml_cuda_op_silu_single(sum) : sum;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}
+#endif
+
+#ifdef GGML_USE_HIP
+extern "C" {
+GGML_BACKEND_API void ggml_hip_qwen4_gdn_token_prepare_v1();
+void ggml_hip_qwen4_gdn_token_prepare_v1() {}
+}
+
+static void qwen4_launch_token_gdn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    namespace gdn = qwen4_token_gdn_service;
+    static_assert(gdn::head_dim == token_gdn::head_dim && gdn::qk_heads == token_gdn::qk_heads &&
+            gdn::v_heads == token_gdn::v_heads && gdn::channels == token_gdn::input_channels);
+    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA20);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == gdn::packed_values &&
+                ggml_nelements(dst) == gdn::packed_values && ggml_is_contiguous(dst));
+    const auto * past = dst->src[0];
+    const auto * conv = dst->src[1];
+    const auto * qkv = dst->src[2];
+    const auto * ba = dst->src[3];
+    const auto * bias = dst->src[4];
+    const auto * decay = dst->src[5];
+    for (auto * src : {past, conv, qkv, ba, bias, decay}) {
+        GGML_ASSERT(src && src->data && src->type == GGML_TYPE_F32);
+    }
+    GGML_ASSERT(past->ne[0] == 3 && past->ne[1] == gdn::channels && ggml_is_contiguous(past) &&
+                ggml_nelements(past) == gdn::history_values);
+    GGML_ASSERT(conv->ne[0] == 4 && conv->ne[1] == gdn::channels && ggml_is_contiguous(conv) &&
+                ggml_nelements(conv) == 4*gdn::channels);
+    GGML_ASSERT(qkv->ne[0] == gdn::channels && ggml_nelements(qkv) == gdn::channels &&
+                qkv->nb[0] == sizeof(float) && (qkv->nb[1] == gdn::channels*sizeof(float) ||
+                    qkv->nb[1] == gdn::packed_qkv_stride*sizeof(float)));
+    GGML_ASSERT(ggml_nelements(ba) == 2*gdn::v_heads && ggml_is_contiguous(ba) &&
+                ggml_nelements(bias) == gdn::v_heads && ggml_is_contiguous(bias) &&
+                ggml_nelements(decay) == gdn::v_heads && ggml_is_contiguous(decay));
+    GGML_ASSERT(reinterpret_cast<uintptr_t>(conv->data) % alignof(float4) == 0 &&
+                reinterpret_cast<uintptr_t>(dst->data) % alignof(float4) == 0);
+
+    auto * values = static_cast<float *>(dst->data);
+    token_gdn::inputs in{static_cast<const float *>(qkv->data), static_cast<const float *>(past->data),
+        static_cast<const float *>(conv->data), static_cast<const float *>(ba->data),
+        static_cast<const float *>(bias->data), static_cast<const float *>(decay->data), gdn::head_dim,
+        ggml_get_op_params_f32(dst, gdn::rms_eps_slot), ggml_get_op_params_f32(dst, gdn::l2_scale_slot)};
+    token_gdn::outputs out{values + gdn::history_offset, values, values + gdn::qk_values,
+        values + 2*gdn::qk_values, values + gdn::beta_offset, values + gdn::gate_offset};
+    const auto launch = ggml_cuda_kernel_launch_params(token_gdn::head_blocks + 1, 32, 0, ctx.stream());
+    ggml_cuda_kernel_launch(token_gdn::prepare, launch, in, out);
+    static const bool logged = [] {
+        GGML_LOG_INFO("ggml_cuda: Qwen4 GDN token preparation active\n");
+        return true;
+    }();
+    GGML_UNUSED(logged);
+}
+#endif
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
+#ifdef GGML_USE_HIP
+    if (ggml_get_op_params_i32(dst, 0) == qwen4_token_gdn_service::op_tag) {
+        GGML_ASSERT(!bias_add_node && !silu_dst);
+        qwen4_launch_token_gdn(ctx, dst);
+        return;
+    }
+#endif
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const bool fuse_bias = bias_add_node != nullptr;
@@ -192,6 +334,51 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(out->type == GGML_TYPE_F32);
+
+#ifdef GGML_USE_HIP
+    if (ggml_get_op_params_i32(dst, 0) == 4) {
+        const auto * qkv = dst->src[2];
+        GGML_ASSERT(qkv && qkv->type == GGML_TYPE_F32 && qkv->ne[0] == nr && qkv->ne[1] == n_t);
+        GGML_ASSERT(src0->ne[0] == 3 && nc == 4 && nr == 8192 && n_t >= 64 && n_s == 1 && !fuse_bias);
+        GGML_ASSERT(qkv->nb[0] == sizeof(float) && qkv->nb[1] % sizeof(float) == 0 && out->nb[0] == sizeof(float));
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && src1->nb[1] == sizeof(float4) &&
+                reinterpret_cast<uintptr_t>(src1->data) % alignof(float4) == 0);
+        const auto launch = ggml_cuda_kernel_launch_params(dim3(nr/256, (n_t + 15)/16, 1), 256, 0, stream);
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_cuda: Qwen4 GDN direct convolution active\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+        const auto * qkv_data = static_cast<const float *>(qkv->data);
+        if (fuse_silu) {
+            ggml_cuda_kernel_launch(qwen4_gdn_conv_direct<true>, launch, src0_d, qkv_data, src1_d, dst_d,
+                    int(n_t), qkv->nb[1]/sizeof(float), out->nb[1]/sizeof(float));
+        } else {
+            ggml_cuda_kernel_launch(qwen4_gdn_conv_direct<false>, launch, src0_d, qkv_data, src1_d, dst_d,
+                    int(n_t), qkv->nb[1]/sizeof(float), out->nb[1]/sizeof(float));
+        }
+        return;
+    }
+    if (ggml_get_op_params_i32(dst, 0) == 3) {
+        GGML_ASSERT(nc == 4 && nr == 8192 && src0->ne[0] == n_t + 9 && src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(src1->nb[1] == 4*sizeof(float) && out->nb[0] == sizeof(float) && !fuse_bias);
+        const dim3 blocks((n_t + 31)/32, nr/32, n_s);
+        const auto launch = ggml_cuda_kernel_launch_params(blocks, 256, 0, stream);
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_cuda: Qwen4 PLE dilated conv active\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+        if (fuse_silu) {
+            ggml_cuda_kernel_launch(qwen4_ple_conv_dilated<true>, launch, src0_d, src1_d, dst_d, int(n_t),
+                    src0->nb[1]/sizeof(float), src0->nb[2]/sizeof(float), out->nb[1]/sizeof(float), out->nb[2]/sizeof(float));
+        } else {
+            ggml_cuda_kernel_launch(qwen4_ple_conv_dilated<false>, launch, src0_d, src1_d, dst_d, int(n_t),
+                    src0->nb[1]/sizeof(float), src0->nb[2]/sizeof(float), out->nb[1]/sizeof(float), out->nb[2]/sizeof(float));
+        }
+        return;
+    }
+#endif
     if (fuse_bias) {
         GGML_ASSERT(bias->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_is_contiguous(bias));

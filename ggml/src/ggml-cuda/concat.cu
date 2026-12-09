@@ -314,6 +314,37 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
     }
 }
 
+#ifdef GGML_USE_HIP
+// The source has contiguous channels and the destination has contiguous tokens.
+static __global__ void concat_transposed_f32(const float * history, const float * input, float * dst,
+                                             int prefix, int tokens, int channels, int64_t token_stride) {
+    constexpr int tile = 32;
+    __shared__ float block[tile][tile + 1];
+    const int token0 = blockIdx.x * tile;
+    const int chan0  = blockIdx.y * tile;
+    const int lane   = threadIdx.x;
+
+    for (int i = threadIdx.y; i < tile; i += blockDim.y) {
+        if (token0 + i < tokens && chan0 + lane < channels) {
+            block[i][lane] = input[(token0 + i)*token_stride + chan0 + lane];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < tile; i += blockDim.y) {
+        const int channel = chan0 + i;
+        if (channel < channels) {
+            float * row = dst + int64_t(channel)*(prefix + tokens);
+            if (blockIdx.x == 0 && lane < prefix) {
+                row[lane] = history[int64_t(channel)*prefix + lane];
+            }
+            if (token0 + lane < tokens) {
+                row[prefix + token0 + lane] = block[lane][i];
+            }
+        }
+    }
+}
+#endif
+
 void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -321,6 +352,26 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
     const int32_t dim = ((int32_t *) dst->op_params)[0];
+
+#ifdef GGML_USE_HIP
+    static const bool tiled = [] {
+        const char * value = getenv("GGML_CUDA_QWEN4_TRANSPOSE");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (tiled && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA20 && dim == 0 &&
+            dst->type == GGML_TYPE_F32 && src0->type == dst->type && src1->type == dst->type &&
+            ggml_is_matrix(dst) && ggml_is_contiguous(dst) && ggml_is_contiguous(src0) &&
+            src0->ne[0] > 0 && src0->ne[0] <= 32 && src1->ne[0] >= 128 &&
+            dst->ne[0] <= INT32_MAX && dst->ne[1] <= 65535*32 &&
+            src1->nb[1] == sizeof(float) && src1->nb[0] % sizeof(float) == 0) {
+        const dim3 grid((src1->ne[0] + 31)/32, (dst->ne[1] + 31)/32, 1);
+        concat_transposed_f32<<<grid, dim3(32, 8, 1), 0, stream>>>(
+                (const float *)src0->data, (const float *)src1->data, (float *)dst->data,
+                src0->ne[0], src1->ne[0], dst->ne[1], src1->nb[0]/sizeof(float));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
 
     GGML_ASSERT(src0->type == src1->type);
     GGML_ASSERT(dst->type  == src0->type);
