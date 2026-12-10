@@ -162,12 +162,6 @@ llama_memory_recurrent::llama_memory_recurrent(
             this->rs_replay = false;
             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
         }
-        empty_planned_cid.resize(size, -1);
-        empty_reserved.resize(size, 0);
-        empty_old_shared_cid.resize(size, -1);
-        empty_shared_rem.resize(size, 0);
-        empty_node_pool.reserve(size);
-        ensure_empty_node_pool();
     }
 
     {
@@ -537,52 +531,29 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 }
 
-void llama_memory_recurrent::ensure_empty_node_pool() {
-    if (!is_empty()) {
-        return;
-    }
-    while (empty_node_pool.size() < size) {
-        std::set<llama_seq_id> tmp;
-        auto it = tmp.insert(0).first;
-        empty_node_pool.push_back(tmp.extract(it));
-    }
-}
-
 bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
-    ensure_empty_node_pool();
+    auto org_cells = cells;
+    auto org_used = used;
+    auto org_head = head;
+    auto org_n    = n;
+    auto org_rs_z = rs_z;
 
     bool success = true;
-    {
-        struct state_guard {
-            llama_memory_recurrent & self;
-            std::vector<mem_cell> org_cells;
-            uint32_t org_used;
-            uint32_t org_head;
-            uint32_t org_n;
-            int32_t  org_rs_z;
-            ~state_guard() {
-                self.cells = std::move(org_cells);
-                self.used  = org_used;
-                self.head  = org_head;
-                self.n     = org_n;
-                self.rs_z  = org_rs_z;
-            }
-        } guard { *this, cells, used, head, n, rs_z };
-
-        for (const auto & ubatch : ubatches) {
-            if (!find_slot(ubatch)) {
-                success = false;
-                break;
-            }
+    for (const auto & ubatch : ubatches) {
+        if (!find_slot(ubatch)) {
+            success = false;
+            break;
         }
     }
 
-    // Replenish any nodes consumed during the dry run so subsequent apply() calls never allocate.
-    if (success) {
-        ensure_empty_node_pool();
-    }
+    // restore the original state
+    cells = std::move(org_cells);
+    used  = org_used;
+    head  = org_head;
+    n     = org_n;
+    rs_z  = org_rs_z;
 
     return success;
 }
@@ -602,15 +573,13 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     // When the recurrent cache has zero layers (e.g., MTP draft context), there are no recurrent state
     // tensors to align; allow unequal-sequence ubatches and simply track per-sequence tail positions.
     if (is_empty() && !ubatch.equal_seqs()) {
-        // Validate and plan using pre-allocated scratch buffers before mutating cells or head.
-        // Pre-pooled std::set nodes (replenished by ctor/prepare) guarantee zero allocations during commit.
-        std::fill(empty_planned_cid.begin(), empty_planned_cid.end(), -1);
-        std::fill(empty_reserved.begin(), empty_reserved.end(), 0);
-        std::fill(empty_old_shared_cid.begin(), empty_old_shared_cid.end(), -1);
+        std::vector<int32_t> planned_cid(size, -1);
+        std::vector<uint8_t> reserved(size, 0);
+        std::vector<int32_t> old_shared_cid(size, -1);
+        std::vector<size_t>  shared_rem(size, 0);
         for (uint32_t idx = 0; idx < size; ++idx) {
-            empty_shared_rem[idx] = cells[idx].seq_id.size();
+            shared_rem[idx] = cells[idx].seq_id.size();
         }
-        size_t nodes_needed = 0;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
                 const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -618,16 +587,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                     LLAMA_LOG_ERROR("%s: seq_id=%d >= n_seq_max=%u Try using a bigger --parallel value\n", __func__, seq_id, n_seq_max);
                     return false;
                 }
-                if (empty_planned_cid[seq_id] >= 0) {
+                if (planned_cid[seq_id] >= 0) {
                     continue;
                 }
                 const int32_t cid = cells[seq_id].tail;
                 const bool cid_valid = cid >= 0 && (uint32_t) cid < size && cells[cid].has_seq_id(seq_id);
-                if (!cid_valid || empty_shared_rem[cid] > 1) {
+                if (!cid_valid || shared_rem[cid] > 1) {
                     int32_t found = -1;
                     for (uint32_t k = 0; k < size; ++k) {
                         const uint32_t idx = (search_head + k) % size;
-                        if (cells[idx].is_empty() && !empty_reserved[idx]) {
+                        if (cells[idx].is_empty() && !reserved[idx]) {
                             found = (int32_t) idx;
                             break;
                         }
@@ -636,46 +605,29 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                         return false;
                     }
                     if (cid_valid) {
-                        empty_old_shared_cid[seq_id] = cid;
-                        --empty_shared_rem[cid];
-                    } else {
-                        ++nodes_needed;
+                        old_shared_cid[seq_id] = cid;
+                        --shared_rem[cid];
                     }
-                    empty_reserved[found] = 1;
-                    empty_planned_cid[seq_id] = found;
+                    reserved[found] = 1;
+                    planned_cid[seq_id] = found;
                 } else {
-                    empty_planned_cid[seq_id] = cid;
+                    planned_cid[seq_id] = cid;
                 }
             }
         }
-        // Only allocates if find_slot() was called directly without prepare(); prepare() always ensures
-        // empty_node_pool.size() >= size before apply().
-        while (empty_node_pool.size() < nodes_needed) {
-            std::set<llama_seq_id> tmp;
-            auto it = tmp.insert(0).first;
-            empty_node_pool.push_back(tmp.extract(it));
-        }
 
-        // Zero-allocation noexcept commit using node extraction / pooled node transfer.
         int32_t min = size > 0 ? (int32_t) size - 1 : 0;
         int32_t max = -1;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
                 const llama_seq_id seq_id = ubatch.seq_id[i][j];
-                const int32_t cid = empty_planned_cid[seq_id];
+                const int32_t cid = planned_cid[seq_id];
                 auto & cell = cells[cid];
-                if (empty_old_shared_cid[seq_id] >= 0) {
-                    auto nh = cells[empty_old_shared_cid[seq_id]].seq_id.extract(seq_id);
-                    empty_old_shared_cid[seq_id] = -1;
-                    if (nh) {
-                        cell.seq_id.insert(std::move(nh));
-                    }
-                } else if (cell.is_empty()) {
-                    auto nh = std::move(empty_node_pool.back());
-                    empty_node_pool.pop_back();
-                    nh.value() = seq_id;
-                    cell.seq_id.insert(std::move(nh));
+                if (old_shared_cid[seq_id] >= 0) {
+                    cells[old_shared_cid[seq_id]].seq_id.erase(seq_id);
+                    old_shared_cid[seq_id] = -1;
                 }
+                cell.seq_id.insert(seq_id);
                 cells[seq_id].tail = cid;
                 cell.pos = ubatch.pos[i];
                 cell.src0 = cid;

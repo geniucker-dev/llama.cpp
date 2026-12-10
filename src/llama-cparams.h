@@ -76,6 +76,6 @@ struct llama_cparams {
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
 
-    // validated GPU output.weight borrowed from a paired Qwen4 target context under mtp_head_lease
+    // validated GPU output.weight borrowed from a paired Qwen4 target context (target outlives draft, like ctx_other)
     ggml_tensor * mtp_head_weight;
 };

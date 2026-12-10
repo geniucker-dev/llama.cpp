@@ -858,10 +858,7 @@ struct moe_cache_reader {
 
         st.next = (st.next + n_disp) % st.slots.size();
         if (read_failed) {
-            try {
-                LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
-            } catch (...) {
-            }
+            LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
         }
     }
 };
@@ -2489,28 +2486,18 @@ struct llama_moe_cache::impl {
             pinned_fill_q6 += l.experts[2]->type == GGML_TYPE_Q6_K;
             pinned_fill_with_cpu += !cpu.empty();
         }
-        // Emit diagnostic logs only after all weights and slot maps have been enqueued.
         if (log_hot_admission) {
-            static const bool logged = []() noexcept {
-                try {
-                    LLAMA_LOG_INFO("qwen4 online expert admission active\n");
-                } catch (...) {
-                }
+            static const bool logged = [] {
+                LLAMA_LOG_INFO("qwen4 online expert admission active\n");
                 return true;
             }();
             GGML_UNUSED(logged);
         }
         if (log_pinned_unavail) {
-            try {
-                LLAMA_LOG_WARN("qwen4 pinned MoE fill unavailable, keeping original upload sources\n");
-            } catch (...) {
-            }
+            LLAMA_LOG_WARN("qwen4 pinned MoE fill unavailable, keeping original upload sources\n");
         }
         if (log_pinned_active) {
-            try {
-                LLAMA_LOG_INFO("qwen4 pinned MoE fill active (ROCm_Host, %zu bytes)\n", fill_packet_bytes);
-            } catch (...) {
-            }
+            LLAMA_LOG_INFO("qwen4 pinned MoE fill active (ROCm_Host, %zu bytes)\n", fill_packet_bytes);
         }
 
         return true;
@@ -3272,20 +3259,11 @@ struct llama_moe_cache::impl {
     }
 };
 
-extern void qwen4_moe_dev_register_impl(const llama_moe_cache * c, void * p, void (*pre)(void *, int64_t, bool, bool), void (*post)(void *), void (*abort_fn)(void *));
-extern void qwen4_moe_dev_unregister_impl(const llama_moe_cache * c);
-
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
-    qwen4_moe_dev_register_impl(this, pimpl.get(),
-        [](void * o, int64_t nt, bool ms, bool hdr) { static_cast<impl *>(o)->dev_pre_step(nt, ms, hdr); },
-        [](void * o) { static_cast<impl *>(o)->dev_post_sync(); },
-        [](void * o) { static_cast<impl *>(o)->dev_abort_step(); });
 }
 
-llama_moe_cache::~llama_moe_cache() {
-    qwen4_moe_dev_unregister_impl(this);
-}
+llama_moe_cache::~llama_moe_cache() = default;
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
@@ -3591,51 +3569,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     return res;
 }
 
-static std::mutex g_qwen4_dev_cache_mu;
-struct qwen4_dev_hooks { void * obj; void (*pre)(void *, int64_t, bool, bool); void (*post)(void *); void (*abort_fn)(void *); };
-static std::unordered_map<const llama_moe_cache *, qwen4_dev_hooks> g_qwen4_dev_cache_map;
-void qwen4_moe_dev_register_impl(const llama_moe_cache * c, void * p, void (*pre)(void *, int64_t, bool, bool), void (*post)(void *), void (*abort_fn)(void *)) {
-    std::lock_guard<std::mutex> lk(g_qwen4_dev_cache_mu);
-    g_qwen4_dev_cache_map[c] = { p, pre, post, abort_fn };
-}
-void qwen4_moe_dev_unregister_impl(const llama_moe_cache * c) {
-    std::lock_guard<std::mutex> lk(g_qwen4_dev_cache_mu);
-    g_qwen4_dev_cache_map.erase(c);
+void llama_moe_cache::dev_pre_step(int64_t n_tokens, bool multi_seq, bool has_dev_route) {
+    pimpl->dev_pre_step(n_tokens, multi_seq, has_dev_route);
 }
 
-extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq, bool has_dev_route);
-extern void qwen4_moe_dev_post_sync(llama_moe_cache * cache);
-extern void qwen4_moe_dev_abort_step(llama_moe_cache * cache);
-
-void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq, bool has_dev_route) {
-    if (!cache) return;
-    qwen4_dev_hooks h = {};
-    {
-        std::lock_guard<std::mutex> lk(g_qwen4_dev_cache_mu);
-        auto it = g_qwen4_dev_cache_map.find(cache);
-        if (it != g_qwen4_dev_cache_map.end()) h = it->second;
-    }
-    if (h.pre) h.pre(h.obj, n_tokens, multi_seq, has_dev_route);
+void llama_moe_cache::dev_post_sync() {
+    pimpl->dev_post_sync();
 }
 
-void qwen4_moe_dev_post_sync(llama_moe_cache * cache) {
-    if (!cache) return;
-    qwen4_dev_hooks h = {};
-    {
-        std::lock_guard<std::mutex> lk(g_qwen4_dev_cache_mu);
-        auto it = g_qwen4_dev_cache_map.find(cache);
-        if (it != g_qwen4_dev_cache_map.end()) h = it->second;
-    }
-    if (h.post) h.post(h.obj);
-}
-
-void qwen4_moe_dev_abort_step(llama_moe_cache * cache) {
-    if (!cache) return;
-    qwen4_dev_hooks h = {};
-    {
-        std::lock_guard<std::mutex> lk(g_qwen4_dev_cache_mu);
-        auto it = g_qwen4_dev_cache_map.find(cache);
-        if (it != g_qwen4_dev_cache_map.end()) h = it->second;
-    }
-    if (h.abort_fn) h.abort_fn(h.obj);
+void llama_moe_cache::dev_abort_step() {
+    pimpl->dev_abort_step();
 }

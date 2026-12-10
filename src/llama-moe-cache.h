@@ -87,6 +87,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // Device-side MoE routing lifecycle hooks (called by llama_context around graph compute and sync)
+    void dev_pre_step(int64_t n_tokens, bool multi_seq, bool has_dev_route);
+    void dev_post_sync();
+    void dev_abort_step();
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

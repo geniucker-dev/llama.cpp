@@ -10,9 +10,6 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
-extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq, bool has_dev_route);
-extern void qwen4_moe_dev_post_sync(llama_moe_cache * cache);
-extern void qwen4_moe_dev_abort_step(llama_moe_cache * cache);
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -22,7 +19,6 @@ extern void qwen4_moe_dev_abort_step(llama_moe_cache * cache);
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -62,38 +58,6 @@ static bool llama_tensors_exact_equal(const ggml_tensor * a, const ggml_tensor *
         }
     }
     return true;
-}
-
-llama_context::mtp_head_consumer_guard::~mtp_head_consumer_guard() {
-    auto held = std::move(lease); // keeps lease->mu alive until after lock_guard unlocks
-    if (held != nullptr && owner != nullptr) {
-        std::lock_guard<std::recursive_mutex> lk(held->mu);
-        auto & consumers = held->consumers;
-        consumers.erase(std::remove(consumers.begin(), consumers.end(), owner), consumers.end());
-        owner->cparams.mtp_head_weight = nullptr;
-    }
-}
-
-bool llama_context::check_mtp_head_lease_locked(std::unique_lock<std::recursive_mutex> & lk) {
-    if (mtp_head_consumer.lease == nullptr) {
-        return true;
-    }
-    if (mtp_head_consumer.lease->weight != nullptr) {
-        return true;
-    }
-    // Source target context was destroyed: revoke shared weight locally and fall back to own model.output.
-    // Caller retains a local strong ref to lease until after lk unlocks.
-    cparams.mtp_head_weight = nullptr;
-    gf_res_prev_active      = nullptr;
-    for (auto & res : gf_res_prev) {
-        if (res) {
-            res->reset();
-        }
-    }
-    mtp_head_consumer.lease.reset();
-    lk.unlock();
-    sched_need_reserve = true;
-    return false;
 }
 
 //
@@ -672,22 +636,13 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        // Eagerly create an owned lease on Qwen4 target contexts so paired MTP drafts can borrow output.weight safely.
-        if (model.arch == LLM_ARCH_QWEN4EXP &&
-                cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
-                !model.no_alloc() &&
-                model.output && model.output->buffer && !ggml_backend_buffer_is_host(model.output->buffer)) {
-            mtp_head_owned_lease = std::make_shared<mtp_head_lease>();
-            mtp_head_owned_lease->weight = model.output;
-        }
-
-        // Bind paired Qwen4 target GPU output.weight for Slim MTP when explicitly enabled and fully verified byte-for-byte
+        // Bind paired Qwen4 target GPU output.weight for Slim MTP when explicitly enabled and verified exact.
+        // Lifetime follows the same contract as ctx_other: target context/model outlives the paired draft context.
         if (llama_mtp_share_head_enabled() &&
                 model.arch == LLM_ARCH_QWEN4EXP &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 params.ctx_other != nullptr &&
                 params.ctx_other != this &&
-                params.ctx_other->mtp_head_owned_lease != nullptr &&
                 !model.no_alloc() &&
                 !params.ctx_other->model.no_alloc() &&
                 &params.ctx_other->model != &model &&
@@ -716,16 +671,9 @@ llama_context::llama_context(
                 }
             }
             if (layout_ok && backend_ok && llama_tensors_exact_equal(tgt_out, dft_out)) {
-                auto lease = params.ctx_other->mtp_head_owned_lease;
-                std::lock_guard<std::recursive_mutex> lk(lease->mu);
-                if (lease->weight == tgt_out) {
-                    lease->consumers.push_back(this);
-                    mtp_head_consumer.owner = this;
-                    mtp_head_consumer.lease = lease;
-                    cparams.mtp_head_weight = tgt_out;
-                    LLAMA_LOG_INFO("qwen4 slim-mtp: bound paired target GPU output.weight (verified %.2f MiB exact)\n",
-                            ggml_nbytes(tgt_out) / (1024.0 * 1024.0));
-                }
+                cparams.mtp_head_weight = tgt_out;
+                LLAMA_LOG_INFO("qwen4 slim-mtp: sharing paired target GPU output.weight (verified %.2f MiB exact)\n",
+                        ggml_nbytes(tgt_out) / (1024.0 * 1024.0));
             }
         }
 
@@ -752,35 +700,10 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // Discard any pending dev-route feedback without scheduling swaps before draining the scheduler.
     if (moe_cache) {
-        qwen4_moe_dev_abort_step(moe_cache.get());
+        moe_cache->dev_abort_step();
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
-    if (auto held = std::move(mtp_head_consumer.lease)) {
-        std::lock_guard<std::recursive_mutex> lk(held->mu);
-        try {
-            synchronize_unlocked();
-        } catch (...) {
-        }
-        auto & consumers = held->consumers;
-        consumers.erase(std::remove(consumers.begin(), consumers.end(), this), consumers.end());
-        cparams.mtp_head_weight = nullptr;
-    } else {
-        synchronize_unlocked();
-    }
-    if (auto owned = std::move(mtp_head_owned_lease)) {
-        std::lock_guard<std::recursive_mutex> lk(owned->mu);
-        owned->weight = nullptr;
-        for (llama_context * consumer : owned->consumers) {
-            if (consumer == nullptr || !consumer->sched) {
-                continue;
-            }
-            try {
-                ggml_backend_sched_synchronize(consumer->sched.get());
-            } catch (...) {
-            }
-        }
-        owned->consumers.clear();
-    }
+    synchronize();
     if (qwen4_overlap_requested() || qwen4_full_bank_requested()) {
         qwen4_overlap_release(this);
     }
@@ -942,18 +865,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
-    auto held = mtp_head_consumer.lease;
-    std::unique_lock<std::recursive_mutex> head_lk;
-    if (held != nullptr) {
-        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
-    }
-
-    synchronize_unlocked();
-
-    if (held != nullptr) {
-        check_mtp_head_lease_locked(head_lk);
-        sched_need_reserve = false;
-    }
+    synchronize();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1113,22 +1025,13 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    auto held = mtp_head_consumer.lease;
-    std::unique_lock<std::recursive_mutex> head_lk;
-    if (held != nullptr) {
-        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
-    }
-    synchronize_unlocked();
-}
-
-void llama_context::synchronize_unlocked() {
     if (!sched) {
         return;
     }
 
     ggml_backend_sched_synchronize(sched.get());
     if (moe_cache) {
-        qwen4_moe_dev_post_sync(moe_cache.get());
+        moe_cache->dev_post_sync();
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -1205,13 +1108,6 @@ llama_memory_t llama_context::get_memory() const {
 bool llama_context::memory_update(bool optimize) {
     if (!memory) {
         return false;
-    }
-
-    auto held = mtp_head_consumer.lease;
-    std::unique_lock<std::recursive_mutex> head_lk;
-    if (held != nullptr) {
-        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
-        check_mtp_head_lease_locked(head_lk);
     }
 
     {
@@ -2046,15 +1942,6 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    auto held = mtp_head_consumer.lease;
-    std::unique_lock<std::recursive_mutex> head_lk;
-    if (held != nullptr) {
-        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
-        if (!check_mtp_head_lease_locked(head_lk)) {
-            sched_reserve();
-        }
-    }
-
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2111,20 +1998,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     if (moe_cache) {
-        qwen4_moe_dev_pre_step(moe_cache.get(), ubatch.n_tokens, ubatch.n_seqs_unq >= 2, res->has_moe_dev_route);
+        moe_cache->dev_pre_step(ubatch.n_tokens, ubatch.n_seqs_unq >= 2, res->has_moe_dev_route);
     }
     ggml_status status = GGML_STATUS_FAILED;
     try {
         status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     } catch (...) {
         if (moe_cache) {
-            qwen4_moe_dev_abort_step(moe_cache.get());
+            moe_cache->dev_abort_step();
         }
         throw;
     }
     if (status != GGML_STATUS_SUCCESS) {
         if (moe_cache) {
-            qwen4_moe_dev_abort_step(moe_cache.get());
+            moe_cache->dev_abort_step();
         }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2524,11 +2411,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
-
-    if (auto held = mtp_head_consumer.lease) {
-        std::unique_lock<std::recursive_mutex> head_lk(held->mu);
-        check_mtp_head_lease_locked(head_lk);
-    }
 
     sched_reserve();
 
@@ -3339,13 +3221,6 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
-    auto held = mtp_head_consumer.lease;
-    std::unique_lock<std::recursive_mutex> head_lk;
-    if (held != nullptr) {
-        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
-        check_mtp_head_lease_locked(head_lk);
-    }
-
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -4736,13 +4611,6 @@ void llama_context::opt_epoch_iter(
             const auto & ubatch = mctx->get_ubatch();
 
             n_outputs = ubatch.n_tokens;
-
-            auto held = mtp_head_consumer.lease;
-            std::unique_lock<std::recursive_mutex> head_lk;
-            if (held != nullptr) {
-                head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
-                check_mtp_head_lease_locked(head_lk);
-            }
 
             if (!mctx->apply()) {
                 LLAMA_LOG_ERROR("%s: failed to update the memory context\n", __func__);

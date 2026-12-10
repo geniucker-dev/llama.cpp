@@ -1948,10 +1948,6 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
         CUDA_CHECK(cudaFreeHost(ptr));
         throw;
     }
-    if (buffer == nullptr) {
-        CUDA_CHECK(cudaFreeHost(ptr));
-        return nullptr;
-    }
     buffer->buft = buft;
     buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
 
@@ -3633,27 +3629,6 @@ static void ggml_cuda_graph_evaluate_and_capture(
             } else {
                 stream_ctx.concurrent_events.clear();
             }
-
-            // Best-effort join of any forked concurrent streams if an exception unwinds mid-region,
-            // ensuring stream 0 can end capture cleanly and never leaving curr_stream_no on a child stream.
-            struct concurrent_region_unwind_guard {
-                ggml_backend_cuda_context *     cuda_ctx;
-                bool &                          active;
-                ggml_cuda_concurrent_event *&   ev;
-                ~concurrent_region_unwind_guard() {
-                    if (active && ev != nullptr) {
-                        cudaStream_t main_stream = cuda_ctx->stream(cuda_ctx->device, 0);
-                        for (int k = 1; k <= ev->n_streams; ++k) {
-                            (void) cudaEventRecord(ev->join_events[k - 1], cuda_ctx->stream(cuda_ctx->device, k));
-                            (void) cudaStreamWaitEvent(main_stream, ev->join_events[k - 1]);
-                        }
-                        (void) cudaGetLastError();
-                        active = false;
-                        ev     = nullptr;
-                    }
-                    cuda_ctx->curr_stream_no = 0;
-                }
-            } region_guard{cuda_ctx, is_concurrent_event_active, concurrent_event};
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];

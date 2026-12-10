@@ -146,16 +146,6 @@ private:
     // Preserve the pre-empty-disable replay state flag for state_write_meta/state_read_meta wire compatibility.
     bool rs_replay_meta = false;
 
-    // Pre-allocated scratch and std::set node pool for zero-layer (is_empty()) unequal-seq find_slot(),
-    // ensuring apply() commits without heap allocations or exceptions.
-    std::vector<int32_t> empty_planned_cid;
-    std::vector<uint8_t> empty_reserved;
-    std::vector<int32_t> empty_old_shared_cid;
-    std::vector<size_t>  empty_shared_rem;
-    std::vector<std::set<llama_seq_id>::node_type> empty_node_pool;
-
-    void ensure_empty_node_pool();
-
     size_t total_size() const;
 
     size_t size_r_bytes() const;
