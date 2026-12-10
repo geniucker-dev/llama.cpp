@@ -2149,7 +2149,14 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
+        static const bool vega20_bf16_hb = [] {
+            const char * v = std::getenv("MI50_BF16_PREFILL_HB");
+            return !v || v[0] != '0';
+        }();
+        if (cc == GGML_CUDA_CC_VEGA20 && vega20_bf16_hb && src1->ne[1] > 32) {
+            // MI50 (gfx906) has 26.8 TFLOP/s v_pk_fma_f16 (CUBLAS_COMPUTE_16F) vs ~4.5 TFLOP/s SGEMM.
+            compute_type = GGML_TYPE_F16;
+        } else if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
             compute_type = GGML_TYPE_F32;
         }
         if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {

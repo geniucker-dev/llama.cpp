@@ -73,6 +73,60 @@ static void launch_gfx906_routed_fine_tail(const mmq_args & args, const ggml_cud
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_gfx906_routed_fine_tail<type>), shared);
     mul_mat_q_gfx906_routed_fine_tail<type><<<grid, block, shared, stream>>>(args);
 }
+
+namespace dense_planar_q4_any {
+static __global__ __launch_bounds__(dense_planar_q4::threads, 2) void mmq_any(
+        const char * packed, const int * y, float * dst, const int cols) {
+#if defined(__gfx906__)
+    constexpr int j = dense_planar_q4::j;
+    constexpr int i = ggml_cuda_mmq_get_I(GGML_TYPE_Q4_K, j, false, GGML_PREC_Q8);
+    extern __shared__ int ids[];
+    if (threadIdx.y == 0) {
+        ids[threadIdx.x] = threadIdx.x;
+    }
+    __syncthreads();
+    const int y0 = blockIdx.x * j;
+    const int x0 = blockIdx.y * i;
+    const int live = min(j, cols - y0);
+    mul_mat_q_process_tile<GGML_TYPE_Q4_K, j, false, false, GGML_PREC_Q8, false, j, dense_planar_q4::stage>(
+        packed, nullptr, x0 * planar::blocks, y + size_t(y0) * (sizeof(block_q8_1_mmq) / sizeof(int)), ids,
+        dst + size_t(y0) * planar::rows + x0, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0, nullptr, nullptr,
+        planar::blocks, cols, planar::rows, i - 1, live, 0, planar::blocks);
+#else
+    GGML_UNUSED_VARS(packed, y, dst, cols);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool enabled(const ggml_tensor * weight, const ggml_tensor * input, const ggml_tensor * dst, int device) {
+    static const bool opt_in = [] {
+        const char * flag = getenv("MI50_QWEN4_DENSE_Q4_PLANAR");
+        return flag && strcmp(flag, "1") == 0;
+    }();
+    return opt_in && ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VEGA20 &&
+        weight->buffer && !weight->view_src &&
+        ggml_backend_buffer_get_usage(weight->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_backend_buffer_get_type(weight->buffer) == ggml_backend_cuda_buffer_type(device) &&
+        weight->type == GGML_TYPE_Q4_K && weight->ne[0] == planar::width && weight->ne[1] == planar::rows &&
+        ggml_is_matrix(weight) && ggml_is_contiguous(weight) &&
+        reinterpret_cast<uintptr_t>(weight->data) % alignof(uint4) == 0 &&
+        input->type == GGML_TYPE_F32 && input->ne[0] == planar::width &&
+        input->ne[1] >= 1024 &&
+        ggml_is_matrix(input) && ggml_is_contiguous(input) && ggml_is_matrix(dst) && ggml_is_contiguous(dst);
+}
+
+static void launch(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    constexpr int blocks = planar::rows * planar::blocks / (dense_planar_q4::threads / 8);
+    ggml_cuda_pool_alloc<char> packed(ctx.pool(), dense_planar_q4::packed_bytes);
+    dense_planar_q4::pack<<<blocks, dense_planar_q4::threads, 0, stream>>>(
+        reinterpret_cast<const block_q4_K *>(args.x), packed.get());
+    const auto config = ggml_cuda_mmq_get_config(GGML_TYPE_Q4_K, dense_planar_q4::j, false, GGML_CUDA_CC_VEGA20, GGML_PREC_Q8);
+    const size_t lds = mmq_get_nbytes_shared(config, GGML_CUDA_CC_VEGA20);
+    mmq_any<<<dim3(args.ntj, planar::rows / config.I), dim3(64, 4), lds, stream>>>(
+        packed.get(), args.y, args.dst, args.ncols_dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace dense_planar_q4_any
 #endif // GGML_USE_HIP
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -386,6 +440,11 @@ void ggml_cuda_mul_mat_q(
         if (!fusion && !fallback && J_best == dense_planar_q4::j && prec_src1 == GGML_PREC_Q8 &&
                 dense_planar_q4::enabled(src0, src1, dst, id)) {
             dense_planar_q4::launch(ctx, args, stream);
+            return;
+        }
+        if (!fusion && !fallback && J_best == dense_planar_q4::j && prec_src1 == GGML_PREC_Q8 &&
+                dense_planar_q4_any::enabled(src0, src1, dst, id)) {
+            dense_planar_q4_any::launch(ctx, args, stream);
             return;
         }
         if (!fusion && !fallback && J_best == dense_output_planar_q4::j && prec_src1 == GGML_PREC_Q8 &&
