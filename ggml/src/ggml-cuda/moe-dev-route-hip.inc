@@ -81,89 +81,117 @@ __global__ void qwen4_moe_dev_route_kernel(
     const int tid = threadIdx.x;
     qwen4_moe_dev_layer_slot * slot = &d_shared->layers[layer_idx];
 
+    __shared__ uint64_t s_miss_mask;
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_n_unique;
+    __shared__ int32_t  s_ids[QWEN4_MOE_DEV_MAX_SLOTS];
+    __shared__ int32_t  s_slot_to_out[QWEN4_MOE_DEV_MAX_SLOTS];
     __shared__ int32_t  s_u_exp[QWEN4_MOE_DEV_MAX_SLOTS];
     __shared__ uint32_t s_u_mask[QWEN4_MOE_DEV_MAX_SLOTS];
     __shared__ int32_t  s_u_out[QWEN4_MOE_DEV_MAX_SLOTS][QWEN4_MOE_DEV_MAX_ROWS];
 
-    if (tid == 0) {
-        const uint32_t seq = ++(*d_seq);
-        s_seq = seq;
-
-        int32_t n_unique = 0;
-        int32_t n_out    = 0;
-
-        const int32_t total = n_rows * QWEN4_MOE_DEV_TOP_K;
-        for (int32_t idx = 0; idx < total; ++idx) {
-            const int32_t row = idx >> 3;
-            const int32_t k   = idx & 7;
-            const int32_t e   = d_ids[idx];
-            slot->route_ids[idx] = e;
-
+    const int32_t total = n_rows * QWEN4_MOE_DEV_TOP_K; // <= 64 (fits in warp 0)
+    if (tid < 64) {
+        bool is_miss = false;
+        if (tid < total) {
+            const int32_t e = d_ids[tid];
+            s_ids[tid] = e;
             const int32_t s = (e >= 0 && e < n_expert) ? d_slot_map[e] : -1;
             if (s >= 0 && s < n_slots) {
-                d_out_slots[idx] = s;
-                slot->slot_to_out[idx] = -1;
+                d_out_slots[tid] = s;
             } else {
                 // Skip missed expert on GPU (id = -1 per upstream #33618: zero HBM reads; CPU merge fills result).
-                d_out_slots[idx] = -1;
-                const int32_t out_i = n_out++;
-                slot->slot_to_out[idx] = out_i;
-
-                int32_t found = -1;
-                for (int32_t u = 0; u < n_unique; ++u) {
-                    if (s_u_exp[u] == e) {
-                        found = u;
-                        break;
-                    }
-                }
-                if (found >= 0) {
-                    s_u_mask[found] |= (1u << row);
-                    s_u_out[found][row] = out_i;
-                } else {
-                    const int32_t u = n_unique++;
-                    s_u_exp[u] = e;
-                    s_u_mask[u] = (1u << row);
-                    for (int32_t rr = 0; rr < n_rows; ++rr) {
-                        s_u_out[u][rr] = -1;
-                    }
-                    s_u_out[u][row] = out_i;
-                }
+                d_out_slots[tid] = -1;
+                is_miss = true;
+            }
+            // Coalesced parallel PCIe write of route_ids (1 transaction instead of 16 serial)
+            slot->route_ids[tid] = e;
+        }
+        const uint64_t miss_mask = __ballot(is_miss);
+        if (tid == 0) {
+            const uint32_t seq = ++(*d_seq);
+            s_seq = seq;
+            s_miss_mask = miss_mask;
+            d_shared->route_nrows[layer_idx] = (uint32_t) n_rows;
+            d_shared->route_seqs[layer_idx]  = seq;
+            if (miss_mask == 0ull) {
+                *d_last_n_miss = 0u;
             }
         }
-
-        for (int32_t u = 0; u < n_unique; ++u) {
-            slot->miss_expert[u]     = s_u_exp[u];
-            slot->miss_row_mask[u]   = s_u_mask[u];
-            for (int32_t rr = 0; rr < n_rows; ++rr) {
-                slot->miss_out_idx[u][rr] = s_u_out[u][rr];
-            }
-        }
-        slot->n_rows        = (uint32_t) n_rows;
-        slot->n_embd        = (uint32_t) n_embd;
-        slot->n_unique_miss = (uint32_t) n_unique;
-
-        *d_last_n_miss = (uint32_t) n_unique;
-        s_n_unique = (uint32_t) n_unique;
-
-        // Record route sequence for post-step host frequency tracking (no fence needed before GPU sync).
-        d_shared->route_nrows[layer_idx] = (uint32_t) n_rows;
-        d_shared->route_seqs[layer_idx]  = seq;
     }
     __syncthreads();
 
-    if (s_n_unique > 0) {
-        const int32_t total_f = n_rows * n_embd;
-        for (int32_t j = tid; j < total_f; j += blockDim.x) {
-            slot->act[j] = d_cur[j];
+    if (s_miss_mask == 0ull) {
+        return;
+    }
+
+    // Overlap: warps 1..3 (192 threads) vector-copy act[total_f] via float4 while warp 0 thread 0 builds miss tables.
+    if (tid >= 64) {
+        const int32_t total_f4 = (n_rows * n_embd) >> 2;
+        const float4 * __restrict__ src4 = reinterpret_cast<const float4 *>(d_cur);
+        float4 * __restrict__ dst4 = reinterpret_cast<float4 *>(slot->act);
+        for (int32_t j = tid - 64; j < total_f4; j += 192) {
+            dst4[j] = src4[j];
         }
-        __syncthreads();
-        if (tid == 0) {
-            __threadfence_system();
-            __hip_atomic_store((uint32_t *) &slot->req_seq, s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            __hip_atomic_store((uint32_t *) &d_shared->req_seqs[layer_idx], s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if (tid == 0) {
+        for (int32_t idx = 0; idx < total; ++idx) {
+            s_slot_to_out[idx] = -1;
         }
+        int32_t n_unique = 0;
+        int32_t n_out    = 0;
+        uint64_t m = s_miss_mask;
+        while (m) {
+            const int32_t idx = __ffsll((long long) m) - 1;
+            m &= (m - 1ull);
+            const int32_t row = idx >> 3;
+            const int32_t e   = s_ids[idx];
+            const int32_t out_i = n_out++;
+            s_slot_to_out[idx] = out_i;
+
+            int32_t found = -1;
+            for (int32_t u = 0; u < n_unique; ++u) {
+                if (s_u_exp[u] == e) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                s_u_mask[found] |= (1u << row);
+                s_u_out[found][row] = out_i;
+            } else {
+                const int32_t u = n_unique++;
+                s_u_exp[u] = e;
+                s_u_mask[u] = (1u << row);
+                for (int32_t rr = 0; rr < n_rows; ++rr) {
+                    s_u_out[u][rr] = -1;
+                }
+                s_u_out[u][row] = out_i;
+            }
+        }
+        s_n_unique = (uint32_t) n_unique;
+        *d_last_n_miss = (uint32_t) n_unique;
+        slot->n_rows        = (uint32_t) n_rows;
+        slot->n_embd        = (uint32_t) n_embd;
+        slot->n_unique_miss = (uint32_t) n_unique;
+    }
+    __syncthreads();
+
+    if (tid < total) {
+        slot->slot_to_out[tid] = s_slot_to_out[tid];
+    }
+    if (tid < (int) s_n_unique) {
+        slot->miss_expert[tid]   = s_u_exp[tid];
+        slot->miss_row_mask[tid] = s_u_mask[tid];
+        for (int32_t rr = 0; rr < n_rows; ++rr) {
+            slot->miss_out_idx[tid][rr] = s_u_out[tid][rr];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence_system();
+        __hip_atomic_store((uint32_t *) &slot->req_seq, s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store((uint32_t *) &d_shared->req_seqs[layer_idx], s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -193,10 +221,11 @@ __global__ void qwen4_moe_dev_merge_kernel(
     }
     __syncthreads();
 
-    const float * src = &slot->cpu_out[out_i * n_embd];
-    float * dst = &d_experts[slot_idx * n_embd];
-    for (int32_t j = tid; j < n_embd; j += blockDim.x) {
-        dst[j] = src[j];
+    const float4 * __restrict__ src4 = reinterpret_cast<const float4 *>(&slot->cpu_out[out_i * n_embd]);
+    float4 * __restrict__ dst4 = reinterpret_cast<float4 *>(&d_experts[slot_idx * n_embd]);
+    const int32_t n_f4 = n_embd >> 2;
+    for (int32_t j = tid; j < n_f4; j += blockDim.x) {
+        dst4[j] = src4[j];
     }
 }
 
