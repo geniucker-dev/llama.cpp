@@ -156,9 +156,9 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 
     if (is_empty()) {
-        if (n_rs_seq > 0) {
-            n_rs_seq  = 0;
-            rs_replay = false;
+        if (this->n_rs_seq > 0 || this->rs_replay) {
+            this->n_rs_seq  = 0;
+            this->rs_replay = false;
             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
         }
     }
@@ -169,7 +169,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_p = size_p_bytes();
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq%s), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
-                (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq, rs_replay ? " replay" : "",
+                (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, this->n_rs_seq, this->rs_replay ? " replay" : "",
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
                 ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
                 ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
@@ -567,6 +567,61 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     // For recurrent state architectures (like Mamba or RWKV),
     // each cache cell can store the state for a whole sequence.
     // A slot should be always be contiguous.
+
+    // When the recurrent cache has zero layers (e.g., MTP draft context), there are no recurrent state
+    // tensors to align; allow unequal-sequence ubatches and simply track per-sequence tail positions.
+    if (is_empty() && !ubatch.equal_seqs()) {
+        int32_t min = size - 1;
+        int32_t max = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const llama_seq_id seq_id = ubatch.seq_id[i][j];
+                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+                    LLAMA_LOG_ERROR("%s: seq_id=%d >= n_seq_max=%u Try using a bigger --parallel value\n", __func__, seq_id, n_seq_max);
+                    return false;
+                }
+                auto & seq_meta = cells[seq_id];
+                int32_t cid = seq_meta.tail;
+                if (cid < 0 || cells[cid].seq_id.size() > 1) {
+                    if (cid >= 0) {
+                        cells[cid].seq_id.erase(seq_id);
+                    }
+                    int32_t found = -1;
+                    for (uint32_t k = 0; k < size; ++k) {
+                        const uint32_t idx = (head + k) % size;
+                        if (cells[idx].is_empty()) {
+                            found = (int32_t) idx;
+                            break;
+                        }
+                    }
+                    if (found < 0) {
+                        return false;
+                    }
+                    cid = found;
+                    seq_meta.tail = cid;
+                }
+                auto & cell = cells[cid];
+                cell.pos = ubatch.pos[i];
+                cell.seq_id.clear();
+                cell.seq_id.insert(seq_id);
+                cell.src0 = cid;
+                cell.src  = cid;
+                cell.rs_max = 0;
+                if (cid < min) min = cid;
+                if (cid > max) max = cid;
+            }
+        }
+        if (min > max) {
+            min = 0;
+            max = 0;
+        }
+        head = min;
+        n    = max - min + 1;
+        rs_z = -1;
+        used = std::count_if(cells.begin(), cells.end(),
+            [](const mem_cell & cell){ return !cell.is_empty(); });
+        return true;
+    }
 
     // can only process batches with an equal number of new tokens in each sequence
     GGML_ASSERT(ubatch.equal_seqs());

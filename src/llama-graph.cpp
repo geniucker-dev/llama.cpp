@@ -591,6 +591,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
 
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
+    GGML_ASSERT(rep_n->ne[0] == n_seqs && rep_cols->ne[1] == n_seqs);
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
@@ -614,7 +615,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= s_copy->ne[0] == mctx->get_n_rs();
 
-    res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= s_copy_main->ne[0] == std::min<int64_t>(params.ubatch.n_seqs, mctx->get_n_rs());
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
@@ -1343,7 +1344,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == std::min<int64_t>(params.ubatch.n_seqs, mctx->get_recr()->get_n_rs());
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1391,7 +1392,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == std::min<int64_t>(params.ubatch.n_seqs, mctx->get_recr()->get_n_rs());
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1465,7 +1466,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == std::min<int64_t>(params.ubatch.n_seqs, mctx->get_recr()->get_n_rs());
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1553,7 +1554,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == std::min<int64_t>(params.ubatch.n_seqs, mctx->get_recr()->get_n_rs());
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -4259,7 +4260,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
 
     const int64_t n_rs   = mctx_cur->get_n_rs();
-    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seqs = std::min<int64_t>(ubatch.n_seqs, n_rs);
 
     inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
     ggml_set_input(inp->s_copy);
@@ -4276,6 +4277,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->has_rep = mctx_cur->get_rs_replay();
     if (inp->has_rep) {
+        GGML_ASSERT(ubatch.n_seqs <= n_rs);
         // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
         const int64_t n_conv_r = hparams.ssm_d_conv - 1;
         const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;

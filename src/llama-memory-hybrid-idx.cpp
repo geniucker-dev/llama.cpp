@@ -90,12 +90,19 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
                 const bool unified = (get_mem_attn()->get_n_stream() == 1);
 
-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
+                // When the recurrent cache has zero layers (e.g., Slim MTP draft context with unified KV),
+                // there is no recurrent state requiring equal-length sequences per ubatch: avoid splitting
+                // mixed-length multi-slot draft batches (e.g., 2+1 tokens) into two separate passes.
+                if (get_mem_recr()->is_empty() && unified) {
+                    ubatch = balloc.split_simple(n_ubatch);
+                } else {
+                    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+                    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                    //   so that the rollback snapshots remain valid
+                    const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                }
             }
 
             if (ubatch.n_tokens == 0) {

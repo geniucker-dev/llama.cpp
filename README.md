@@ -12,6 +12,7 @@ Tested with [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dea
 | **16K (`16,384` / `1,024` tok)** | **`1,239.78 tok/s`** | **`69.64 tok/s`** (greedy) / **`58.32 tok/s`** (daily) | `15.38 GiB` |
 | **80K Long Thinking (`82,392` / `4,096` tok)** | **`1,056.23 tok/s`** | **`71.62 tok/s`** (daily thinking) | `15.34 GiB` |
 | **205K Vision + Text (`205,001` / `512` tok)** | **`974.35 tok/s`** | **`55.16 tok/s`** | `15.48 GiB`, `mmproj-BF16` on CPU |
+| **Concurrent `C=2` (`--parallel 2`, `2 × 256` tok)** | **`~1,012 tok/s`** (`4K+4K`) | **`125.63 tok/s`** agg (same-topic)<br>**`112.58 tok/s`** agg greedy / **`110.01 tok/s`** daily (diverse)<br>**`107.18 tok/s`** agg (`4K+4K` diverse) | `15.18 GiB`, `53–64 tok/s` per stream (`C=1` bit-exact parity preserved) |
 
 ## Test Hardware & Setup
 
@@ -29,8 +30,8 @@ Tested with [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dea
 
 - **`gfx906` GEMM / GEMV Kernels**: Arbitrary-chunk `Q4_K/Q6_K` planar prefill (`dense_planar_q4_any`), half-wave zero-idle-lane `K=512` `MMVQ`, vectorized BF16/F32 `MMVF`, and opt-in `v_pk_fma_f16` BF16 prefill (`MI50_BF16_PREFILL_HB=1`) for validated workloads.
 - **`Q8_1` Activation Caching & Operator Fusion**: Cross-projection `src1_q8_1` reuse in `MMVQ` and `MMQ` (including bundled routed MoE caching), fused `Q8_1` emission directly from `rms_norm_mul` and `unary_gated` (SwiGLU/GeGLU), 6-in-1 Gate+Up+SwiGLU fusion across `--moe-cache` views, and 4-in-1 shared-expert gate-mul-add fusion.
-- **16 GiB MoE Overflow & Heterogeneous CPU/GPU Scheduling**: `O(N·K)` counting-sort `mm_ids_helper`, device-side MoE routing (`MI50_QWEN4_MOE_DEV_ROUTE=1`), and P/E-core-aware adaptive CPU miss execution with software weight prefetching to cut DDR5 miss tail latency.
-- **Multi-Shape ROCm HIP Graphs & Slim MTP Speculative Decoding**: Graph caching keyed by topology and representative tensor shapes (avoiding ROCm `hipGraphExecUpdate` crashes under dynamic shapes), deferred MTP state commit, rolling draft KV trimming, and single-step accepted KV cell retention.
+- **16 GiB MoE Overflow & Heterogeneous CPU/GPU Scheduling**: `O(N·K)` counting-sort `mm_ids_helper`, device-side MoE routing (`MI50_QWEN4_MOE_DEV_ROUTE=1`), runtime-dispatched AVX-VNNI / AVX2 multi-token fused `Q4_K`/`Q6_K` CPU miss kernels with fused Phase 1+3 quantization on 13 physical cores, and concurrent-only miss-driven adaptive async swap DMA (`64`-slot pinned staging).
+- **Multi-Shape ROCm HIP Graphs & Slim MTP Speculative Decoding**: Graph caching keyed by topology and representative tensor shapes (avoiding ROCm `hipGraphExecUpdate` crashes under dynamic shapes), deferred MTP state commit, rolling draft KV trimming, single-step accepted KV cell retention, and unified mixed-length (`2+1`) draft batching with zero-layer recurrent caches (`split_simple`).
 - **Hybrid Architecture Kernels**: Vectorized Gated DeltaNet (GDN) linear attention with register RMSNorm, 4-stream Hyper-Connections (`dsv4_hc_pre`/`post` and fused paths), and QSA sparse attention / Lightning Indexer.
 
 ## Applicability to Other Models

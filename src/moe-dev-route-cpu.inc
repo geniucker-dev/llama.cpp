@@ -14,6 +14,9 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 
 namespace {
 
@@ -22,6 +25,232 @@ static inline void qwen4_cpu_pause() {
     _mm_pause();
 #endif
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__clang__) && __clang_major__ >= 12) || (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11)
+#define QWEN4_HAVE_AVXVNNI_INTRIN 1
+#else
+#define QWEN4_HAVE_AVXVNNI_INTRIN 0
+#endif
+
+static constexpr size_t QWEN4_Q4K_BYTES = 144;
+static constexpr size_t QWEN4_Q6K_BYTES = 210;
+static constexpr size_t QWEN4_Q8K_BYTES = 292;
+
+static constexpr uint8_t k_qwen4_k4_shuffle[256] = {
+     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+     2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+     4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
+     6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+     8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
+    10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+    12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
+    14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15
+};
+
+static constexpr uint8_t k_qwen4_k6_shuffle[128] = {
+     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+     2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+     4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+     6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+     8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    10,10,10,10,10,10,10,10,11,11,11,11,11,11,11,11,
+    12,12,12,12,12,12,12,12,13,13,13,13,13,13,13,13,
+    14,14,14,14,14,14,14,14,15,15,15,15,15,15,15,15
+};
+
+#define QWEN4_DEFINE_Q4K_MULTI(FN_NAME, TARGET_ATTR, DPWSSD_EXPR) \
+template <int K> \
+__attribute__((target(TARGET_ATTR))) \
+static void FN_NAME(int nb, float * __restrict__ out, const void * __restrict__ vx, const void * const * __restrict__ vys) { \
+    const uint8_t * __restrict__ xb = (const uint8_t *) vx; \
+    const uint8_t * yb[K]; \
+    __m256 acc[K]; \
+    __m128 acc_m[K]; \
+    for (int t = 0; t < K; ++t) { \
+        yb[t]    = (const uint8_t *) vys[t]; \
+        acc[t]   = _mm256_setzero_ps(); \
+        acc_m[t] = _mm_setzero_ps(); \
+    } \
+    const __m256i m4 = _mm256_set1_epi8(0x0F); \
+    static constexpr uint32_t kmask1 = 0x3f3f3f3fu; \
+    static constexpr uint32_t kmask2 = 0x0f0f0f0fu; \
+    static constexpr uint32_t kmask3 = 0x03030303u; \
+    for (int i = 0; i < nb; ++i) { \
+        const uint8_t * __restrict__ xi = xb + (size_t) i * QWEN4_Q4K_BYTES; \
+        uint16_t d_raw = 0, dmin_raw = 0; \
+        std::memcpy(&d_raw,    xi + 0, 2); \
+        std::memcpy(&dmin_raw, xi + 2, 2); \
+        const float xd    = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) d_raw))); \
+        const float xdmin = -_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) dmin_raw))); \
+        uint32_t utmp[4]; \
+        std::memcpy(utmp, xi + 4, 12); \
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4); \
+        const uint32_t uaux = utmp[1] & kmask1; \
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4); \
+        utmp[2] = uaux; \
+        utmp[0] &= kmask1; \
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32((int) utmp[3], (int) utmp[2], (int) utmp[1], (int) utmp[0])); \
+        const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1); \
+        const __m128i sc128   = _mm256_extracti128_si256(mins_and_scales, 0); \
+        const __m256i scales  = _mm256_inserti128_si256(_mm256_castsi128_si256(sc128), sc128, 1); \
+        float yd[K]; \
+        __m256i sumi[K]; \
+        for (int t = 0; t < K; ++t) { \
+            const uint8_t * yi = yb[t] + (size_t) i * QWEN4_Q8K_BYTES; \
+            std::memcpy(&yd[t], yi, sizeof(float)); \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i *) (yi + 260)); \
+            const __m128i q8s    = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1)); \
+            const __m128i prod   = _mm_madd_epi16(mins128, q8s); \
+            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(yd[t] * xdmin), _mm_cvtepi32_ps(prod), acc_m[t]); \
+            sumi[t]  = _mm256_setzero_si256(); \
+        } \
+        const uint8_t * __restrict__ q4 = xi + 16; \
+        for (int j = 0; j < 4; ++j) { \
+            const __m256i scale_l = _mm256_shuffle_epi8(scales, _mm256_loadu_si256((const __m256i *) (k_qwen4_k4_shuffle + (2*j + 0) * 32))); \
+            const __m256i scale_h = _mm256_shuffle_epi8(scales, _mm256_loadu_si256((const __m256i *) (k_qwen4_k4_shuffle + (2*j + 1) * 32))); \
+            const __m256i q4bits  = _mm256_loadu_si256((const __m256i *) (q4 + j * 32)); \
+            const __m256i q4l     = _mm256_and_si256(q4bits, m4); \
+            const __m256i q4h     = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4); \
+            for (int t = 0; t < K; ++t) { \
+                const uint8_t * __restrict__ q8 = yb[t] + (size_t) i * QWEN4_Q8K_BYTES + 4 + j * 64; \
+                const __m256i q8l  = _mm256_loadu_si256((const __m256i *) q8); \
+                const __m256i q8h  = _mm256_loadu_si256((const __m256i *) (q8 + 32)); \
+                const __m256i p16l = _mm256_maddubs_epi16(q4l, q8l); \
+                const __m256i p16h = _mm256_maddubs_epi16(q4h, q8h); \
+                DPWSSD_EXPR(sumi[t], scale_l, p16l, scale_h, p16h); \
+            } \
+        } \
+        for (int t = 0; t < K; ++t) { \
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(yd[t] * xd), _mm256_cvtepi32_ps(sumi[t]), acc[t]); \
+        } \
+    } \
+    for (int t = 0; t < K; ++t) { \
+        __m128 res = _mm256_extractf128_ps(acc[t], 1); \
+        res = _mm_add_ps(res, _mm256_castps256_ps128(acc[t])); \
+        res = _mm_add_ps(res, _mm_movehl_ps(res, res)); \
+        res = _mm_add_ss(res, _mm_movehdup_ps(res)); \
+        __m128 am = _mm_add_ps(acc_m[t], _mm_movehl_ps(acc_m[t], acc_m[t])); \
+        am = _mm_add_ss(am, _mm_movehdup_ps(am)); \
+        out[t] = _mm_cvtss_f32(res) + _mm_cvtss_f32(am); \
+    } \
+}
+
+#define QWEN4_DEFINE_Q6K_MULTI(FN_NAME, TARGET_ATTR, DPWSSD4_EXPR) \
+template <int K> \
+__attribute__((target(TARGET_ATTR))) \
+static void FN_NAME(int nb, float * __restrict__ out, const void * __restrict__ vx, const void * const * __restrict__ vys) { \
+    const uint8_t * __restrict__ xb = (const uint8_t *) vx; \
+    const uint8_t * yb[K]; \
+    __m256 acc[K]; \
+    for (int t = 0; t < K; ++t) { \
+        yb[t]  = (const uint8_t *) vys[t]; \
+        acc[t] = _mm256_setzero_ps(); \
+    } \
+    const __m256i m3  = _mm256_set1_epi8(3); \
+    const __m256i m12 = _mm256_set1_epi8(12); \
+    const __m256i m48 = _mm256_set1_epi8(48); \
+    const __m256i m64 = _mm256_set1_epi8(-64); \
+    const __m256i m15 = _mm256_set1_epi8(15); \
+    for (int i = 0; i < nb; ++i) { \
+        const uint8_t * __restrict__ xi = xb + (size_t) i * QWEN4_Q6K_BYTES; \
+        uint16_t d_raw = 0; \
+        std::memcpy(&d_raw, xi + 208, 2); \
+        const float xd = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) d_raw))); \
+        const __m128i scales    = _mm_loadu_si128((const __m128i *) (xi + 192)); \
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales); \
+        float yd[K]; \
+        __m256i q8sclsub[K]; \
+        __m256i sumi[K]; \
+        for (int t = 0; t < K; ++t) { \
+            const uint8_t * yi = yb[t] + (size_t) i * QWEN4_Q8K_BYTES; \
+            std::memcpy(&yd[t], yi, sizeof(float)); \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i *) (yi + 260)); \
+            q8sclsub[t] = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5); \
+            sumi[t]     = _mm256_setzero_si256(); \
+        } \
+        const uint8_t * __restrict__ q4 = xi + 0; \
+        const uint8_t * __restrict__ qh = xi + 128; \
+        for (int j = 0; j < 2; ++j) { \
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i *) (q4 + j * 64)); \
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i *) (q4 + j * 64 + 32)); \
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i *) (qh + j * 32)); \
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4); \
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m12), 2); \
+            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, m48); \
+            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, m64), 2); \
+            const __m256i q4_0  = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0); \
+            const __m256i q4_1  = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1); \
+            const __m256i q4_2  = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2); \
+            const __m256i q4_3  = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3); \
+            const int is = j * 4; \
+            const __m256i sc_0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i *) (k_qwen4_k6_shuffle + (is + 0) * 16)))); \
+            const __m256i sc_1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i *) (k_qwen4_k6_shuffle + (is + 1) * 16)))); \
+            const __m256i sc_2 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i *) (k_qwen4_k6_shuffle + (is + 2) * 16)))); \
+            const __m256i sc_3 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i *) (k_qwen4_k6_shuffle + (is + 3) * 16)))); \
+            for (int t = 0; t < K; ++t) { \
+                const uint8_t * __restrict__ q8 = yb[t] + (size_t) i * QWEN4_Q8K_BYTES + 4 + j * 128; \
+                const __m256i p16_0 = _mm256_maddubs_epi16(q4_0, _mm256_loadu_si256((const __m256i *) (q8 +  0))); \
+                const __m256i p16_1 = _mm256_maddubs_epi16(q4_1, _mm256_loadu_si256((const __m256i *) (q8 + 32))); \
+                const __m256i p16_2 = _mm256_maddubs_epi16(q4_2, _mm256_loadu_si256((const __m256i *) (q8 + 64))); \
+                const __m256i p16_3 = _mm256_maddubs_epi16(q4_3, _mm256_loadu_si256((const __m256i *) (q8 + 96))); \
+                DPWSSD4_EXPR(sumi[t], sc_0, p16_0, sc_1, p16_1, sc_2, p16_2, sc_3, p16_3); \
+            } \
+        } \
+        for (int t = 0; t < K; ++t) { \
+            const __m256i diff = _mm256_sub_epi32(sumi[t], q8sclsub[t]); \
+            const float d = yd[t] * xd; \
+            acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(diff), acc[t]); \
+        } \
+    } \
+    for (int t = 0; t < K; ++t) { \
+        __m128 res = _mm256_extractf128_ps(acc[t], 1); \
+        res = _mm_add_ps(res, _mm256_castps256_ps128(acc[t])); \
+        res = _mm_add_ps(res, _mm_movehl_ps(res, res)); \
+        res = _mm_add_ss(res, _mm_movehdup_ps(res)); \
+        out[t] = _mm_cvtss_f32(res); \
+    } \
+}
+
+#define QWEN4_ACC2_AVX2(S, A0, B0, A1, B1) \
+    do { \
+        const __m256i s1 = _mm256_madd_epi16((A0), (B0)); \
+        const __m256i s2 = _mm256_madd_epi16((A1), (B1)); \
+        (S) = _mm256_add_epi32((S), _mm256_add_epi32(s1, s2)); \
+    } while (0)
+
+#define QWEN4_ACC4_AVX2(S, A0, B0, A1, B1, A2, B2, A3, B3) \
+    do { \
+        const __m256i s0 = _mm256_madd_epi16((A0), (B0)); \
+        const __m256i s1 = _mm256_madd_epi16((A1), (B1)); \
+        const __m256i s2 = _mm256_madd_epi16((A2), (B2)); \
+        const __m256i s3 = _mm256_madd_epi16((A3), (B3)); \
+        (S) = _mm256_add_epi32((S), _mm256_add_epi32(s0, s1)); \
+        (S) = _mm256_add_epi32((S), _mm256_add_epi32(s2, s3)); \
+    } while (0)
+
+QWEN4_DEFINE_Q4K_MULTI(qwen4_vdot_q4k_avx2, "avx2,fma,f16c", QWEN4_ACC2_AVX2)
+QWEN4_DEFINE_Q6K_MULTI(qwen4_vdot_q6k_avx2, "avx2,fma,f16c", QWEN4_ACC4_AVX2)
+
+#if QWEN4_HAVE_AVXVNNI_INTRIN
+#define QWEN4_ACC2_VNNI(S, A0, B0, A1, B1) \
+    do { \
+        (S) = _mm256_dpwssd_avx_epi32((S), (A0), (B0)); \
+        (S) = _mm256_dpwssd_avx_epi32((S), (A1), (B1)); \
+    } while (0)
+
+#define QWEN4_ACC4_VNNI(S, A0, B0, A1, B1, A2, B2, A3, B3) \
+    do { \
+        (S) = _mm256_dpwssd_avx_epi32((S), (A0), (B0)); \
+        (S) = _mm256_dpwssd_avx_epi32((S), (A1), (B1)); \
+        (S) = _mm256_dpwssd_avx_epi32((S), (A2), (B2)); \
+        (S) = _mm256_dpwssd_avx_epi32((S), (A3), (B3)); \
+    } while (0)
+
+QWEN4_DEFINE_Q4K_MULTI(qwen4_vdot_q4k_vnni, "avx2,fma,f16c,avxvnni", QWEN4_ACC2_VNNI)
+QWEN4_DEFINE_Q6K_MULTI(qwen4_vdot_q6k_vnni, "avx2,fma,f16c,avxvnni", QWEN4_ACC4_VNNI)
+#endif
+#endif
 
 struct qwen4_dev_layer_weights {
     bool          valid     = false;
@@ -41,14 +270,16 @@ struct qwen4_dev_layer_weights {
 struct qwen4_moe_dev_cpu_pool {
     using traits_cpu_fn_t = const ggml_type_traits_cpu * (*)(enum ggml_type);
 
-    static constexpr int MAX_WORKERS = 16;
+    static constexpr int MAX_WORKERS = 20;
     static constexpr int MAX_FF      = 1024;
     static constexpr size_t MAX_QROW = 8192; // plenty for 2048 floats in Q8_K (~2336 B) or F32 (8192 B)
     static constexpr size_t MAX_QHID = 2048; // plenty for <=1024 floats in Q8_K (~1168 B)
 
     qwen4_moe_dev_shared * shared = nullptr;
     int n_layers = 0;
-    int n_workers = 12;
+    int n_workers = 13;
+    bool has_avx2 = false;
+    bool has_avxvnni = false;
     qwen4_dev_layer_weights layers[QWEN4_MOE_DEV_MAX_LAYERS];
     uint32_t last_req[QWEN4_MOE_DEV_MAX_LAYERS] = {};
 
@@ -57,12 +288,11 @@ struct qwen4_moe_dev_cpu_pool {
     int32_t  job_n_unique = 0;
     int32_t  job_n_embd   = 0;
     int32_t  job_n_ff     = 0;
-    int32_t  job_phase    = 0; // 1 = gate+up+swiglu, 2 = down, 3 = parallel q_hid quant
-    int32_t  job_n_out    = 0;
-    int32_t  job_oi_list[QWEN4_MOE_DEV_MAX_SLOTS] = {};
+    int32_t  job_phase    = 0; // 1 = gate+up+swiglu (+inline q_hid quant), 2 = down
     int32_t  job_exp[QWEN4_MOE_DEV_MAX_SLOTS] = {};
     uint32_t job_mask[QWEN4_MOE_DEV_MAX_SLOTS] = {};
     int32_t  job_out[QWEN4_MOE_DEV_MAX_SLOTS][QWEN4_MOE_DEV_MAX_ROWS] = {};
+    std::atomic<int> exp_rem[QWEN4_MOE_DEV_MAX_SLOTS];
 
     alignas(64) uint8_t q_act[QWEN4_MOE_DEV_MAX_ROWS][MAX_QROW];
     alignas(64) float   hidden[QWEN4_MOE_DEV_MAX_SLOTS][MAX_FF];
@@ -98,7 +328,38 @@ struct qwen4_moe_dev_cpu_pool {
         shared   = shared_ptr;
         n_layers = num_layers;
 
-        int req_threads = 12;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        {
+            unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+            const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
+            if (max_leaf >= 7 && __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+                const bool osxsave = (ecx & (1u << 27)) != 0;
+                const bool avx     = (ecx & (1u << 28)) != 0;
+                const bool fma     = (ecx & (1u << 12)) != 0;
+                const bool f16c    = (ecx & (1u << 29)) != 0;
+                bool ymm_enabled = false;
+                if (osxsave) {
+                    uint32_t xcr0_lo = 0, xcr0_hi = 0;
+                    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+                    ymm_enabled = (xcr0_lo & 0x6u) == 0x6u;
+                }
+                if (ymm_enabled && avx && fma && f16c) {
+                    unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+                    __get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7);
+                    has_avx2 = (ebx7 & (1u << 5)) != 0;
+#if QWEN4_HAVE_AVXVNNI_INTRIN
+                    if (has_avx2 && eax7 >= 1) {
+                        unsigned int eax71 = 0, ebx71 = 0, ecx71 = 0, edx71 = 0;
+                        __get_cpuid_count(7, 1, &eax71, &ebx71, &ecx71, &edx71);
+                        has_avxvnni = (eax71 & (1u << 4)) != 0;
+                    }
+#endif
+                }
+            }
+        }
+#endif
+
+        int req_threads = 13;
         if (const char * env = std::getenv("MI50_QWEN4_MOE_DEV_THREADS")) {
             const int v = std::atoi(env);
             if (v >= 1 && v <= MAX_WORKERS) {
@@ -139,7 +400,8 @@ struct qwen4_moe_dev_cpu_pool {
             }
             const int64_t k = ws[p]->ne[0];
             const size_t qbytes = ggml_row_size(ct->vec_dot_type, k);
-            if (qbytes > MAX_QROW || !ws[p]->data) {
+            const size_t max_q  = (p == 2) ? MAX_QHID : MAX_QROW;
+            if (qbytes > max_q || !ws[p]->data) {
                 return false;
             }
             lw.data[p]       = static_cast<const uint8_t *>(ws[p]->data);
@@ -156,14 +418,37 @@ struct qwen4_moe_dev_cpu_pool {
     }
 
     void pin_thread(int wid) const {
-        // i5-13500 topology (20 logical CPUs): leave P-core 0 (0,1) free for main thread (sampler/HIP/draft).
-        // Pin workers to P-cores 1..5 (2,4,6,8,10) + E-cores (12..19).
-        static constexpr int kCoreOrder[16] = { 2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7 };
-        const int hw = (int) std::thread::hardware_concurrency();
-        if (hw >= 16 && wid < 16) {
+        // Respect process cpuset/affinity mask and assign each worker a unique CPU.
+        // On i5-13500 (20 logical CPUs), prefer leaving P-core 0 (0,1) free for the main thread
+        // and placing 13 physical workers on P-cores 1..5 (2,4,6,8,10) + E-cores (12..19).
+        static constexpr int kCoreOrder[20] = { 2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11, 1, 0 };
+        if (wid < 0) {
+            return;
+        }
+        cpu_set_t avail;
+        CPU_ZERO(&avail);
+        if (sched_getaffinity(0, sizeof(avail), &avail) != 0) {
+            return;
+        }
+        std::vector<int> order;
+        order.reserve(CPU_COUNT(&avail));
+        if (CPU_COUNT(&avail) >= 16) {
+            for (int c : kCoreOrder) {
+                if (c < CPU_SETSIZE && CPU_ISSET(c, &avail)) {
+                    order.push_back(c);
+                    CPU_CLR(c, &avail);
+                }
+            }
+        }
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &avail)) {
+                order.push_back(c);
+            }
+        }
+        if ((size_t) wid < order.size()) {
             cpu_set_t set;
             CPU_ZERO(&set);
-            CPU_SET(kCoreOrder[wid], &set);
+            CPU_SET(order[wid], &set);
             (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
         }
     }
@@ -183,10 +468,8 @@ struct qwen4_moe_dev_cpu_pool {
     void begin_step() {
         in_flight.store(true, std::memory_order_seq_cst);
         if (!active.load(std::memory_order_seq_cst)) {
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                active.store(true, std::memory_order_seq_cst);
-            }
+            std::lock_guard<std::mutex> lk(mu);
+            active.store(true, std::memory_order_seq_cst);
             cv.notify_all();
         }
         if (trace) {
@@ -237,6 +520,61 @@ struct qwen4_moe_dev_cpu_pool {
         shutdown();
     }
 
+    inline void eval_vdot_multi(const qwen4_dev_layer_weights & lw, int p, int n, const uint8_t * w,
+                                const void * const * ys, int k, float * out) const {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (has_avx2 && (n & 255) == 0 && lw.qrow_bytes[p] == (size_t) (n >> 8) * QWEN4_Q8K_BYTES) {
+            const int nb = n >> 8;
+            if (lw.type[p] == GGML_TYPE_Q4_K) {
+#if QWEN4_HAVE_AVXVNNI_INTRIN
+                if (has_avxvnni) {
+                    switch (k) {
+                        case 1: qwen4_vdot_q4k_vnni<1>(nb, out, w, ys); return;
+                        case 2: qwen4_vdot_q4k_vnni<2>(nb, out, w, ys); return;
+                        case 3: qwen4_vdot_q4k_vnni<3>(nb, out, w, ys); return;
+                        case 4: qwen4_vdot_q4k_vnni<4>(nb, out, w, ys); return;
+                        default: break;
+                    }
+                } else
+#endif
+                {
+                    switch (k) {
+                        case 1: qwen4_vdot_q4k_avx2<1>(nb, out, w, ys); return;
+                        case 2: qwen4_vdot_q4k_avx2<2>(nb, out, w, ys); return;
+                        case 3: qwen4_vdot_q4k_avx2<3>(nb, out, w, ys); return;
+                        case 4: qwen4_vdot_q4k_avx2<4>(nb, out, w, ys); return;
+                        default: break;
+                    }
+                }
+            } else if (lw.type[p] == GGML_TYPE_Q6_K) {
+#if QWEN4_HAVE_AVXVNNI_INTRIN
+                if (has_avxvnni) {
+                    switch (k) {
+                        case 1: qwen4_vdot_q6k_vnni<1>(nb, out, w, ys); return;
+                        case 2: qwen4_vdot_q6k_vnni<2>(nb, out, w, ys); return;
+                        case 3: qwen4_vdot_q6k_vnni<3>(nb, out, w, ys); return;
+                        case 4: qwen4_vdot_q6k_vnni<4>(nb, out, w, ys); return;
+                        default: break;
+                    }
+                } else
+#endif
+                {
+                    switch (k) {
+                        case 1: qwen4_vdot_q6k_avx2<1>(nb, out, w, ys); return;
+                        case 2: qwen4_vdot_q6k_avx2<2>(nb, out, w, ys); return;
+                        case 3: qwen4_vdot_q6k_avx2<3>(nb, out, w, ys); return;
+                        case 4: qwen4_vdot_q6k_avx2<4>(nb, out, w, ys); return;
+                        default: break;
+                    }
+                }
+            }
+        }
+#endif
+        for (int t = 0; t < k; ++t) {
+            lw.vdot[p](n, &out[t], 0, w, 0, ys[t], 0, 1);
+        }
+    }
+
     void run_slice(int wid) {
         const auto & lw = layers[job_il];
         const int nu = job_n_unique;
@@ -258,44 +596,59 @@ struct qwen4_moe_dev_cpu_pool {
                     break;
                 }
                 const int r1 = (r0 + chunk < total) ? (r0 + chunk) : total;
-                for (int item = r0; item < r1; ++item) {
-                    const int u = item / n_ff;
-                    const int r = item % n_ff;
+                int pos = r0;
+                while (pos < r1) {
+                    const int u = pos / n_ff;
+                    const int r_start = pos % n_ff;
+                    const int seg_end = std::min(r1, (u + 1) * n_ff);
+                    const int seg_len = seg_end - pos;
                     const int e = job_exp[u];
                     const uint32_t mask = job_mask[u];
-                    const uint8_t * wg = lw.data[0] + (size_t) e * lw.nb2[0] + (size_t) r * lw.nb1[0];
-                    const uint8_t * wu = lw.data[1] + (size_t) e * lw.nb2[1] + (size_t) r * lw.nb1[1];
-#if defined(__x86_64__) || defined(_M_X64)
-                    if (item + 1 < r1 && r + 1 < n_ff) {
-                        const uint8_t * wg_n = wg + lw.nb1[0];
-                        const uint8_t * wu_n = wu + lw.nb1[1];
-                        _mm_prefetch((const char *) wg_n, _MM_HINT_T0);
-                        if (lw.nb1[0] > 256) _mm_prefetch((const char *) (wg_n + 256), _MM_HINT_T0);
-                        if (lw.nb1[0] > 512) _mm_prefetch((const char *) (wg_n + 512), _MM_HINT_T0);
-                        _mm_prefetch((const char *) wu_n, _MM_HINT_T0);
-                        if (lw.nb1[1] > 256) _mm_prefetch((const char *) (wu_n + 256), _MM_HINT_T0);
-                        if (lw.nb1[1] > 512) _mm_prefetch((const char *) (wu_n + 512), _MM_HINT_T0);
-                    }
-#endif
+                    const void * ys[QWEN4_MOE_DEV_MAX_ROWS];
+                    int ois[QWEN4_MOE_DEV_MAX_ROWS];
+                    int k = 0;
                     for (uint32_t m = mask; m; m &= m - 1) {
                         const int rr = __builtin_ctz(m);
-                        float g = 0.0f, up = 0.0f;
-                        lw.vdot[0](n_embd, &g,  0, wg, 0, q_act[rr], 0, 1);
-                        lw.vdot[1](n_embd, &up, 0, wu, 0, q_act[rr], 0, 1);
-                        hidden[job_out[u][rr]][r] = (g / (1.0f + std::exp(-g))) * up;
+                        ys[k]  = q_act[rr];
+                        ois[k] = job_out[u][rr];
+                        ++k;
                     }
+                    const uint8_t * wg_base = lw.data[0] + (size_t) e * lw.nb2[0] + (size_t) r_start * lw.nb1[0];
+                    const uint8_t * wu_base = lw.data[1] + (size_t) e * lw.nb2[1] + (size_t) r_start * lw.nb1[1];
+                    for (int s = 0; s < seg_len; ++s) {
+                        const int r = r_start + s;
+                        const uint8_t * wg = wg_base + (size_t) s * lw.nb1[0];
+                        const uint8_t * wu = wu_base + (size_t) s * lw.nb1[1];
+#if defined(__x86_64__) || defined(_M_X64)
+                        if (s + 1 < seg_len) {
+                            const uint8_t * wg_n = wg + lw.nb1[0];
+                            const uint8_t * wu_n = wu + lw.nb1[1];
+                            _mm_prefetch((const char *) wg_n, _MM_HINT_T0);
+                            if (lw.nb1[0] > 256) _mm_prefetch((const char *) (wg_n + 256), _MM_HINT_T0);
+                            if (lw.nb1[0] > 512) _mm_prefetch((const char *) (wg_n + 512), _MM_HINT_T0);
+                            _mm_prefetch((const char *) wu_n, _MM_HINT_T0);
+                            if (lw.nb1[1] > 256) _mm_prefetch((const char *) (wu_n + 256), _MM_HINT_T0);
+                            if (lw.nb1[1] > 512) _mm_prefetch((const char *) (wu_n + 512), _MM_HINT_T0);
+                        }
+#endif
+                        float gs[QWEN4_MOE_DEV_MAX_ROWS];
+                        float ups[QWEN4_MOE_DEV_MAX_ROWS];
+                        eval_vdot_multi(lw, 0, n_embd, wg, ys, k, gs);
+                        eval_vdot_multi(lw, 1, n_embd, wu, ys, k, ups);
+                        for (int t = 0; t < k; ++t) {
+                            const float g = gs[t];
+                            hidden[ois[t]][r] = (g / (1.0f + std::exp(-g))) * ups[t];
+                        }
+                    }
+                    // Last thread to finish expert u immediately quantizes its q_hid[oi] (eliminates phase 3 barrier!)
+                    if (exp_rem[u].fetch_sub(seg_len, std::memory_order_acq_rel) == seg_len) {
+                        for (int t = 0; t < k; ++t) {
+                            const int oi = ois[t];
+                            lw.qfn[2](hidden[oi], q_hid[oi], n_ff);
+                        }
+                    }
+                    pos = seg_end;
                 }
-            }
-        } else if (job_phase == 3) {
-            const int n_out = job_n_out;
-            const int n_ff  = job_n_ff;
-            for (;;) {
-                const int idx = next_item.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= n_out) {
-                    break;
-                }
-                const int oi = job_oi_list[idx];
-                lw.qfn[2](hidden[oi], q_hid[oi], n_ff);
             }
         } else if (job_phase == 2) {
             const int total = nu * job_n_embd;
@@ -304,6 +657,7 @@ struct qwen4_moe_dev_cpu_pool {
             float * cpu_out = shared->layers[job_il].cpu_out;
             const int tail_at = (total * 2) / 3;
             const int big_chunk = is_pcore ? 32 : 16;
+            alignas(64) float local_out[QWEN4_MOE_DEV_MAX_ROWS][32];
             for (;;) {
                 const int cur = next_item.load(std::memory_order_relaxed);
                 if (cur >= total) {
@@ -315,26 +669,45 @@ struct qwen4_moe_dev_cpu_pool {
                     break;
                 }
                 const int r1 = (r0 + chunk < total) ? (r0 + chunk) : total;
-                for (int item = r0; item < r1; ++item) {
-                    const int u = item / n_embd;
-                    const int r = item % n_embd;
+                int pos = r0;
+                while (pos < r1) {
+                    const int u = pos / n_embd;
+                    const int r_start = pos % n_embd;
+                    const int seg_end = std::min(r1, (u + 1) * n_embd);
+                    const int seg_len = seg_end - pos;
                     const int e = job_exp[u];
                     const uint32_t mask = job_mask[u];
-                    const uint8_t * wd = lw.data[2] + (size_t) e * lw.nb2[2] + (size_t) r * lw.nb1[2];
-#if defined(__x86_64__) || defined(_M_X64)
-                    if (item + 2 < r1 && r + 2 < n_embd) {
-                        const uint8_t * wd_n = wd + 2 * lw.nb1[2];
-                        _mm_prefetch((const char *) wd_n, _MM_HINT_T0);
-                        if (lw.nb1[2] > 256) _mm_prefetch((const char *) (wd_n + 256), _MM_HINT_T0);
-                    }
-#endif
+                    const void * ys[QWEN4_MOE_DEV_MAX_ROWS];
+                    int ois[QWEN4_MOE_DEV_MAX_ROWS];
+                    int k = 0;
                     for (uint32_t m = mask; m; m &= m - 1) {
                         const int rr = __builtin_ctz(m);
-                        float val = 0.0f;
                         const int oi = job_out[u][rr];
-                        lw.vdot[2](n_ff, &val, 0, wd, 0, q_hid[oi], 0, 1);
-                        cpu_out[(size_t) oi * n_embd + r] = val;
+                        ys[k]  = q_hid[oi];
+                        ois[k] = oi;
+                        ++k;
                     }
+                    const uint8_t * wd_base = lw.data[2] + (size_t) e * lw.nb2[2] + (size_t) r_start * lw.nb1[2];
+                    for (int s = 0; s < seg_len; ++s) {
+                        const uint8_t * wd = wd_base + (size_t) s * lw.nb1[2];
+#if defined(__x86_64__) || defined(_M_X64)
+                        if (s + 2 < seg_len) {
+                            const uint8_t * wd_n = wd + 2 * lw.nb1[2];
+                            _mm_prefetch((const char *) wd_n, _MM_HINT_T0);
+                            if (lw.nb1[2] > 256) _mm_prefetch((const char *) (wd_n + 256), _MM_HINT_T0);
+                        }
+#endif
+                        float vals[QWEN4_MOE_DEV_MAX_ROWS];
+                        eval_vdot_multi(lw, 2, n_ff, wd, ys, k, vals);
+                        for (int t = 0; t < k; ++t) {
+                            local_out[t][s] = vals[t];
+                        }
+                    }
+                    // Burst contiguous memcpy to coherent mapped cpu_out (eliminates scattered 4B WC/UC writes)
+                    for (int t = 0; t < k; ++t) {
+                        std::memcpy(&cpu_out[(size_t) ois[t] * n_embd + r_start], local_out[t], (size_t) seg_len * sizeof(float));
+                    }
+                    pos = seg_end;
                 }
             }
         }
@@ -445,39 +818,24 @@ struct qwen4_moe_dev_cpu_pool {
                 job_n_ff     = lw.n_ff;
 
                 uint32_t union_mask = 0;
-                int n_out_cnt = 0;
                 const int nr = std::min((int) slot.n_rows, QWEN4_MOE_DEV_MAX_ROWS);
                 for (int u = 0; u < nu; ++u) {
                     job_exp[u]    = slot.miss_expert[u];
                     job_mask[u]   = slot.miss_row_mask[u];
+                    exp_rem[u].store(lw.n_ff, std::memory_order_relaxed);
                     for (int rr = 0; rr < nr; ++rr) {
                         job_out[u][rr] = slot.miss_out_idx[u][rr];
                     }
-                    for (uint32_t m = job_mask[u]; m; m &= m - 1) {
-                        const int rr = __builtin_ctz(m);
-                        if (n_out_cnt < QWEN4_MOE_DEV_MAX_SLOTS) {
-                            job_oi_list[n_out_cnt++] = job_out[u][rr];
-                        }
-                    }
                     union_mask   |= job_mask[u];
                 }
-                job_n_out = n_out_cnt;
+                alignas(64) float act_tmp[QWEN4_MOE_DEV_MAX_EMBD];
                 for (uint32_t m = union_mask; m; m &= m - 1) {
                     const int rr = __builtin_ctz(m);
-                    lw.qfn[0](slot.act + (size_t) rr * lw.n_embd, q_act[rr], lw.n_embd);
+                    std::memcpy(act_tmp, slot.act + (size_t) rr * lw.n_embd, (size_t) lw.n_embd * sizeof(float));
+                    lw.qfn[0](act_tmp, q_act[rr], lw.n_embd);
                 }
 
                 dispatch_phase(1);
-
-                if (job_n_out >= 3 && n_workers > 1) {
-                    dispatch_phase(3);
-                } else {
-                    for (int idx = 0; idx < job_n_out; ++idx) {
-                        const int oi = job_oi_list[idx];
-                        lw.qfn[2](hidden[oi], q_hid[oi], lw.n_ff);
-                    }
-                }
-
                 dispatch_phase(2);
 
                 stat_jobs.fetch_add(1, std::memory_order_relaxed);
