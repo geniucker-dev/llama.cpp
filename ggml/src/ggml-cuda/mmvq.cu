@@ -1194,19 +1194,21 @@ static __global__ void mul_mat_vec_q_moe(
 }
 
 #if defined(GGML_USE_HIP)
-// Specialized gfx906 (wave64) MoE down_exps kernel for Q4_K with ncols_x == 512 (2 superblocks):
-// Stock mul_mat_vec_q_moe leaves lanes 32..63 completely idle (qi/vdr=16, 2 blocks = 32 lanes).
+// Specialized gfx906 (wave64) MoE down_exps kernel for Q4_K & Q6_K with ncols_x == 512 (2 superblocks):
+// Both Q4_K and Q6_K have QK_K=256, QI=32, VDR=2 (qi/vdr=16), so 2 superblocks only use 32 lanes,
+// leaving lanes 32..63 completely idle in stock mul_mat_vec_q_moe.
 // Split each wave64 into two independent 32-lane half-waves, each computing c_rows_per_half rows
-// (8 rows/block, 0% idle lanes, 5-cycle warp_reduce_sum<32>, 4x fewer blocks).
-template <int c_rows_per_half>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<GGML_TYPE_Q4_K>()*64, 1)
-static __global__ void mul_mat_vec_q_moe_k512_q4k_wave64(
+// (8 rows/block, 0% idle lanes, 5-cycle warp_reduce_sum<32>, 2x-4x fewer blocks).
+template <ggml_type type, int c_rows_per_half>
+__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*64, 1)
+static __global__ void mul_mat_vec_q_moe_k512_wave64(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
         float * __restrict__ dst,
         const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride) {
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
     const uint32_t token_idx = threadIdx.y;
     if (token_idx >= ncols_dst) {
         return;
@@ -1237,7 +1239,7 @@ static __global__ void mul_mat_vec_q_moe_k512_q4k_wave64(
 #pragma unroll
     for (int i = 0; i < c_rows_per_half; ++i) {
         if (uint32_t(row_base + i) < nrows_x) {
-            tmp[i] = vec_dot_q4_K_q8_1(vx, &y[kby], kbx_offset + i*stride_row_x, kqs);
+            tmp[i] = vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x, kqs);
         } else {
             tmp[i] = 0.0f;
         }
@@ -1318,23 +1320,13 @@ static void mul_mat_vec_q_moe_launch(
 
 #if defined(GGML_USE_HIP)
     if (!has_fusion && !fusion.shared_up && ncols_x == 512 && warp_size == 64) {
-        if constexpr (type == GGML_TYPE_Q4_K) {
+        if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
             constexpr int c_rph = 4;
             constexpr int rpb = 2 * c_rph;
             const int64_t nb = (nrows_x + rpb - 1) / rpb;
             const ggml_cuda_kernel_launch_params lp(dim3(nb, nchannels_dst), dim3(64, ncols_dst), 0, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_k512_q4k_wave64<c_rph>, lp,
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_k512_wave64<type, c_rph>, lp,
                 vx, vy, ids, dst, nchannels_y, nrows_x,
-                stride_row_x, stride_col_y, stride_col_dst,
-                stride_channel_x, stride_channel_y, stride_channel_dst,
-                ncols_dst, ids_stride);
-            return;
-        } else if constexpr (type == GGML_TYPE_Q6_K) {
-            constexpr int rpb = 4;
-            const int64_t nb = (nrows_x + rpb - 1) / rpb;
-            const ggml_cuda_kernel_launch_params lp(dim3(nb, nchannels_dst), dim3(64, ncols_dst), 0, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<GGML_TYPE_Q6_K, rpb, false>, lp,
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst,
                 stride_channel_x, stride_channel_y, stride_channel_dst,
                 ncols_dst, ids_stride);

@@ -24,6 +24,9 @@
 #include <initializer_list>
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
+static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b);
+static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t);
+
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
     return s && s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) &&
@@ -1371,8 +1374,24 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (other->type != unary->type) {
             return false;
         }
-        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary)) {
+        if (!ggml_are_same_shape(other, unary)) {
             return false;
+        }
+        const bool c1_ok = ggml_is_contiguous_1(other) && ggml_is_contiguous_1(unary->src[0]);
+        const bool c2_ok = !c1_ok && ggml_is_contiguous_2(unary->src[0]) && ggml_is_contiguous(other) && ggml_is_contiguous(mul) &&
+            unary->src[0]->nb[0] == ggml_element_size(unary->src[0]) &&
+            unary->src[0]->nb[1] == unary->src[0]->ne[0] * unary->src[0]->nb[0] &&
+            unary->src[0]->nb[3] == unary->src[0]->ne[2] * unary->src[0]->nb[2];
+        if (!c1_ok && !c2_ok) {
+            return false;
+        }
+        if (c2_ok) {
+            const int out = node_idx + 1;
+            const ggml_tensor * uroot = ggml_cuda_view_root(unary->src[0]);
+            if (ggml_cuda_tensors_overlap(uroot, mul) ||
+                !ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 2, &out, 1, other)) {
+                return false;
+            }
         }
 
         return true;
@@ -3783,6 +3802,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);
             i += 2;
             continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY &&
+                (ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID ||
+                 ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SILU) &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
+            const ggml_tensor * u = cgraph->nodes[i];
+            ggml_tensor * mul = cgraph->nodes[i + 1];
+            if ((mul->src[0] == u || mul->src[1] == u) && !ggml_is_contiguous_1(u->src[0]) && ggml_is_contiguous_2(u->src[0])) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_view_root(u->src[0])), mul);
+                i += 1;
+                continue;
+            }
         }
 #endif
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).

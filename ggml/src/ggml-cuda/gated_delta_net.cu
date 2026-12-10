@@ -184,12 +184,13 @@ gated_delta_net_cuda(const float * q,
         }
     }
 
-    for (int t = 0; t < n_tokens; t++) {
-        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+    const float * q_t = q + iq3 * sq3 + iq1 * sq1;
+    const float * k_t = k + iq3 * sq3 + iq1 * sq1;
+    const float * v_t = v + sequence * sv3 + h_idx * sv1;
+    int64_t gb_offset = sequence * sb3 + h_idx * sb1;
+    const bool do_rep_store = replay && !KDA && (rep.st[0] != nullptr);
 
-        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+    for (int t = 0; t < n_tokens; t++, q_t += sq2, k_t += sq2, v_t += sv2, gb_offset += sb2) {
         const float * beta_t = beta + gb_offset;
         const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
 
@@ -207,15 +208,22 @@ gated_delta_net_cuda(const float * q,
         }
 
         if constexpr (prologue) {
-            // each step rounds as the op it stands for
-            const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
-            const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
+            // Compute RMSNorm scales directly from register-resident k_reg / q_reg (0 extra memory loads)
+            float sq_k = 0.0f;
+            float sq_q = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r]  = scale_k * k_reg[r];
-                k_reg[r] *= rep.qk_scale;
-                q_reg[r]  = scale_q * q_reg[r];
-                q_reg[r] *= rep.qk_scale;
+                sq_k += k_reg[r] * k_reg[r];
+                sq_q += q_reg[r] * q_reg[r];
+            }
+            sq_k = warp_reduce_sum<lanes_per_col>(sq_k);
+            sq_q = warp_reduce_sum<lanes_per_col>(sq_q);
+            const float scale_k = rsqrtf(sq_k / 128.0f + rep.eps) * rep.qk_scale;
+            const float scale_q = rsqrtf(sq_q / 128.0f + rep.eps) * rep.qk_scale;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r] *= scale_k;
+                q_reg[r] *= scale_q;
             }
 
             beta_val = 1.0f / (1.0f + expf(-beta_val));
@@ -225,7 +233,7 @@ gated_delta_net_cuda(const float * q,
         }
 
         if constexpr (replay && !KDA) {
-            if (rep.st[0] != nullptr) {
+            if (do_rep_store) {
                 // keep the inputs of this token pending: one CTA per k head writes k, each column its v
                 const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
                 if (first && h_idx < neqk1_magic.z) {

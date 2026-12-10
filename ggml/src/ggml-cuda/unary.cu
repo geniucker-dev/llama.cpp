@@ -336,8 +336,63 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+template <float (*op)(float)>
+static __global__ void unary_gated_op_kernel_f32_vec4_contig(
+        const float4 * __restrict__ x, const float4 * __restrict__ g, float4 * __restrict__ dst, const int64_t k4) {
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    const float4 xv = x[i];
+    const float4 gv = g[i];
+    dst[i] = make_float4(
+        op(xv.x) * gv.x,
+        op(xv.y) * gv.y,
+        op(xv.z) * gv.z,
+        op(xv.w) * gv.w);
+}
+
+template <float (*op)(float)>
+static __global__ void unary_gated_op_kernel_f32_vec4_strided(
+        const float4 * __restrict__ x, const float4 * __restrict__ g, float4 * __restrict__ dst,
+        const uint32_t k4, const uint3 n4_fd, const uint32_t o0_4, const uint32_t o1_4) {
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    const uint2 rc = fast_div_modulo(i, n4_fd);
+    const size_t j0 = size_t(rc.x) * o0_4 + rc.y;
+    const size_t j1 = (o0_4 == o1_4) ? j0 : (size_t(rc.x) * o1_4 + rc.y);
+    const float4 xv = x[j0];
+    const float4 gv = g[j1];
+    dst[i] = make_float4(
+        op(xv.x) * gv.x,
+        op(xv.y) * gv.y,
+        op(xv.z) * gv.z,
+        op(xv.w) * gv.w);
+}
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+    if constexpr (std::is_same<T, float>::value) {
+        if (k > 0 && (k & 3) == 0 && (n & 3) == 0 && (o0 & 3) == 0 && (o1 & 3) == 0 &&
+                (uintptr_t(x) & 15) == 0 && (uintptr_t(g) & 15) == 0 && (uintptr_t(dst) & 15) == 0) {
+            const int64_t k4 = k >> 2;
+            const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+            if (o0 == n && o1 == n) {
+                unary_gated_op_kernel_f32_vec4_contig<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                    (const float4 *) x, (const float4 *) g, (float4 *) dst, k4);
+                return;
+            }
+            if (k4 <= INT32_MAX && (n >> 2) > 0 && (n >> 2) <= INT32_MAX) {
+                const uint3 n4_fd = init_fastdiv_values(uint32_t(n >> 2));
+                unary_gated_op_kernel_f32_vec4_strided<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                    (const float4 *) x, (const float4 *) g, (float4 *) dst,
+                    uint32_t(k4), n4_fd, uint32_t(o0 >> 2), uint32_t(o1 >> 2));
+                return;
+            }
+        }
+    }
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
@@ -729,9 +784,10 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 
-    GGML_ASSERT(ggml_is_contiguous_1(unary_src));
+    const bool c1_ok = ggml_is_contiguous_1(unary_src) && ggml_is_contiguous_1(other_src);
+    const bool c2_ok = !c1_ok && ggml_is_contiguous_2(unary_src) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node);
+    GGML_ASSERT(c1_ok || c2_ok);
     GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
-    GGML_ASSERT(ggml_is_contiguous_1(other_src));
     GGML_ASSERT(other_src->nb[0] == ggml_element_size(other_src));
     GGML_ASSERT(ggml_are_same_shape(unary_src, other_src));
 
@@ -742,9 +798,9 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     cudaStream_t stream = ctx.stream();
 
     const int64_t k  = ggml_nelements(mul_node);
-    const int64_t nc = unary_src->ne[0];
-    const int64_t unary_stride = unary_src->nb[1];
-    const int64_t other_stride = other_src->nb[1];
+    const int64_t nc = c2_ok ? (unary_src->ne[0] * unary_src->ne[1]) : unary_src->ne[0];
+    const int64_t unary_stride = c2_ok ? unary_src->nb[2] : unary_src->nb[1];
+    const int64_t other_stride = c2_ok ? (nc * ggml_element_size(other_src)) : other_src->nb[1];
 
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,

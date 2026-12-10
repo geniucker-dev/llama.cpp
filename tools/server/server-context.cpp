@@ -3945,7 +3945,13 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                // For single-step MTP (n_max==1), draft() only evaluated the already-accepted id_last at ckpt.pos_max + 1.
+                // Keep that KV cell so the next round doesn't have to re-evaluate id_last.
+                const bool keep_accepted_pos = !use_ckpt_dft && model_dft &&
+                    llama_model_n_layer_nextn(model_dft) == 1 &&
+                    slot.get_n_draft_max() == 1 && draft.size() <= 1;
+                const llama_pos rm_from = keep_accepted_pos ? ckpt.pos_max + 2 : ckpt.pos_max + 1;
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }

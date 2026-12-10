@@ -304,7 +304,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
                 return (n_kv_max <= DKQ && n_kv >= 16384) ||
                        (n_kv >= 32768 && (Q->ne[1] == 1 || n_kv_max <= 2*DKQ));
             }
-            return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max < n_kv/8);
+            return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max <= n_kv/6);
         }
         if (DKQ == 320 && DV == 256) {
             return n_kv >= 65536 && gqa_ratio >= 64;

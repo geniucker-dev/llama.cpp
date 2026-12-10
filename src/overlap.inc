@@ -275,8 +275,8 @@ void qwen4_full_pipeline_finish_graph(llama_context * lctx) {
 }
 
 const ggml_tensor * qwen4_full_successor(const llama_model & model, const ggml_tensor * current) {
-    const size_t last = model.hparams.n_layer() - 1;
-    for (size_t i = 0; i < last; ++i) {
+    const size_t n_layer = model.hparams.n_layer();
+    for (size_t i = 0; i < n_layer; ++i) {
         const auto & layer = model.layers[i];
         if (current == layer.ffn_gate_exps) {
             return layer.ffn_up_exps;
@@ -285,7 +285,7 @@ const ggml_tensor * qwen4_full_successor(const llama_model & model, const ggml_t
             return layer.ffn_down_exps;
         }
         if (current == layer.ffn_down_exps) {
-            for (size_t j = i + 1; j < last; ++j) {
+            for (size_t j = i + 1; j < n_layer; ++j) {
                 const auto & next = model.layers[j];
                 if (qwen4_overlap_host_bank(next.ffn_gate_exps) && qwen4_overlap_host_bank(next.ffn_up_exps) &&
                         qwen4_overlap_host_bank(next.ffn_down_exps)) {
