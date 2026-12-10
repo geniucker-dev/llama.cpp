@@ -311,6 +311,7 @@ static __global__ void __launch_bounds__(256) dsv4_hc_pre_f32_hc4_vec4(
     if (idx >= total) {
         return;
     }
+    ggml_cuda_pdl_sync();
     const int64_t i4 = idx % n_f4;
     const int64_t it = idx / n_f4;
     const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(x) + it * sx2_4 + i4;
@@ -361,6 +362,7 @@ static __global__ void __launch_bounds__(256) dsv4_hc_post_f32_hc4_vec4(
     if (idx >= total) {
         return;
     }
+    ggml_cuda_pdl_sync();
     const int64_t i4 = idx % n_f4;
     const int64_t it = idx / n_f4;
 

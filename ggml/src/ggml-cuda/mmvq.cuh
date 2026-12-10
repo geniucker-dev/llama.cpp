@@ -18,3 +18,5 @@ void ggml_cuda_op_mul_mat_vec_q(
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
 char * qwen4_q8_1_cache_prealloc_contig(ggml_backend_cuda_context & ctx, const ggml_tensor * t, cudaStream_t stream);
+void   qwen4_q8_1_cache_invalidate_range(const ggml_backend_cuda_context * ctx, const void * ptr, size_t nbytes, uint64_t skip_newer_than = UINT64_MAX);
+uint64_t qwen4_q8_1_cache_prealloc_gen(const ggml_backend_cuda_context * ctx);

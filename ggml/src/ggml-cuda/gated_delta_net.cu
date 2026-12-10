@@ -30,17 +30,8 @@ struct gdn_replay_args {
     const float *   a;
 };
 
-// the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
-static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
-    const float4 x = ((const float4 *) row)[lane % 32];
-    float tmp = 0.0f;
-    tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
-    tmp = warp_reduce_sum<32>(tmp);
-    return rsqrtf(tmp / 128 + eps);
-}
-
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool vec4_aligned = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
@@ -100,7 +91,8 @@ gated_delta_net_cuda(const float * q,
 
     float         s_shard[rows_per_lane];
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
-    constexpr bool vec4_ok = (rows_per_lane % 4 == 0 && S_v % 4 == 0);
+    constexpr bool blocked4 = (rows_per_lane % 4 == 0 && S_v % 4 == 0);
+    constexpr bool vec4_ok  = vec4_aligned && blocked4;
     auto load_row = [&](const float * base, float * reg) __attribute__((always_inline)) {
         if constexpr (vec4_ok) {
             const float4 * b4 = reinterpret_cast<const float4 *>(base);
@@ -108,6 +100,17 @@ gated_delta_net_cuda(const float * q,
             for (int g = 0; g < rows_per_lane / 4; ++g) {
                 const float4 v = b4[g * lanes_per_col + lane_in_col];
                 reg[4*g + 0] = v.x; reg[4*g + 1] = v.y; reg[4*g + 2] = v.z; reg[4*g + 3] = v.w;
+            }
+        } else if constexpr (blocked4) {
+            // Preserve the exact blocked-4 element mapping even on unaligned scalar fallback so
+            // prologue RMSNorm reduction order is independent of buffer alignment.
+#pragma unroll
+            for (int g = 0; g < rows_per_lane / 4; ++g) {
+                const int idx = (g * lanes_per_col + lane_in_col) * 4;
+                reg[4*g + 0] = base[idx + 0];
+                reg[4*g + 1] = base[idx + 1];
+                reg[4*g + 2] = base[idx + 2];
+                reg[4*g + 3] = base[idx + 3];
             }
         } else {
 #pragma unroll
@@ -122,6 +125,15 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int g = 0; g < rows_per_lane / 4; ++g) {
                 b4[g * lanes_per_col + lane_in_col] = make_float4(reg[4*g + 0], reg[4*g + 1], reg[4*g + 2], reg[4*g + 3]);
+            }
+        } else if constexpr (blocked4) {
+#pragma unroll
+            for (int g = 0; g < rows_per_lane / 4; ++g) {
+                const int idx = (g * lanes_per_col + lane_in_col) * 4;
+                base[idx + 0] = reg[4*g + 0];
+                base[idx + 1] = reg[4*g + 1];
+                base[idx + 2] = reg[4*g + 2];
+                base[idx + 3] = reg[4*g + 3];
             }
         } else {
 #pragma unroll
@@ -208,22 +220,65 @@ gated_delta_net_cuda(const float * q,
         }
 
         if constexpr (prologue) {
-            // Compute RMSNorm scales directly from register-resident k_reg / q_reg (0 extra memory loads)
+            // Compute RMSNorm scales directly from register-resident k_reg / q_reg (0 extra memory loads).
+            // Match rms_norm_f32<float, 32, 1, true> exact 32-lane 4-element sum tree unconditionally whenever
+            // blocked4 holds (always true for S_v=128 prologue, independent of buffer alignment).
             float sq_k = 0.0f;
             float sq_q = 0.0f;
+            if constexpr (blocked4) {
+                constexpr int ng = rows_per_lane / 4; // 2 on Wave64 (lanes_per_col=16), 4 on Wave32 (lanes_per_col=8)
+                float pk_g[ng];
+                float pq_g[ng];
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                sq_k += k_reg[r] * k_reg[r];
-                sq_q += q_reg[r] * q_reg[r];
+                for (int g = 0; g < ng; ++g) {
+                    pk_g[g] = k_reg[4*g + 0]*k_reg[4*g + 0] + k_reg[4*g + 1]*k_reg[4*g + 1] +
+                              k_reg[4*g + 2]*k_reg[4*g + 2] + k_reg[4*g + 3]*k_reg[4*g + 3];
+                    pq_g[g] = q_reg[4*g + 0]*q_reg[4*g + 0] + q_reg[4*g + 1]*q_reg[4*g + 1] +
+                              q_reg[4*g + 2]*q_reg[4*g + 2] + q_reg[4*g + 3]*q_reg[4*g + 3];
+                }
+                if constexpr (ng == 2) {
+#if defined(GGML_USE_HIP)
+                    // HIP warp_reduce_sum<32> reduces [0..15] and [16..31] via DPP first, then adds halves via SWAP16.
+                    sq_k = warp_reduce_sum<lanes_per_col>(pk_g[0]) + warp_reduce_sum<lanes_per_col>(pk_g[1]);
+                    sq_q = warp_reduce_sum<lanes_per_col>(pq_g[0]) + warp_reduce_sum<lanes_per_col>(pq_g[1]);
+#else
+                    sq_k = warp_reduce_sum<lanes_per_col>(pk_g[0] + pk_g[1]);
+                    sq_q = warp_reduce_sum<lanes_per_col>(pq_g[0] + pq_g[1]);
+#endif
+                } else if constexpr (ng == 4) {
+#if defined(GGML_USE_HIP)
+                    sq_k = (warp_reduce_sum<lanes_per_col>(pk_g[0]) + warp_reduce_sum<lanes_per_col>(pk_g[1])) +
+                           (warp_reduce_sum<lanes_per_col>(pk_g[2]) + warp_reduce_sum<lanes_per_col>(pk_g[3]));
+                    sq_q = (warp_reduce_sum<lanes_per_col>(pq_g[0]) + warp_reduce_sum<lanes_per_col>(pq_g[1])) +
+                           (warp_reduce_sum<lanes_per_col>(pq_g[2]) + warp_reduce_sum<lanes_per_col>(pq_g[3]));
+#else
+                    sq_k = warp_reduce_sum<lanes_per_col>((pk_g[0] + pk_g[2]) + (pk_g[1] + pk_g[3]));
+                    sq_q = warp_reduce_sum<lanes_per_col>((pq_g[0] + pq_g[2]) + (pq_g[1] + pq_g[3]));
+#endif
+                } else {
+#pragma unroll
+                    for (int g = 0; g < ng; ++g) {
+                        sq_k += pk_g[g];
+                        sq_q += pq_g[g];
+                    }
+                    sq_k = warp_reduce_sum<lanes_per_col>(sq_k);
+                    sq_q = warp_reduce_sum<lanes_per_col>(sq_q);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    sq_k += k_reg[r] * k_reg[r];
+                    sq_q += q_reg[r] * q_reg[r];
+                }
+                sq_k = warp_reduce_sum<lanes_per_col>(sq_k);
+                sq_q = warp_reduce_sum<lanes_per_col>(sq_q);
             }
-            sq_k = warp_reduce_sum<lanes_per_col>(sq_k);
-            sq_q = warp_reduce_sum<lanes_per_col>(sq_q);
-            const float scale_k = rsqrtf(sq_k / 128.0f + rep.eps) * rep.qk_scale;
-            const float scale_q = rsqrtf(sq_q / 128.0f + rep.eps) * rep.qk_scale;
+            const float inv_rms_k = rsqrtf(sq_k / 128.0f + rep.eps);
+            const float inv_rms_q = rsqrtf(sq_q / 128.0f + rep.eps);
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r] *= scale_k;
-                q_reg[r] *= scale_q;
+                k_reg[r] = (k_reg[r] * inv_rms_k) * rep.qk_scale;
+                q_reg[r] = (q_reg[r] * inv_rms_q) * rep.qk_scale;
             }
 
             beta_val = 1.0f / (1.0f + expf(-beta_val));
@@ -365,42 +420,100 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+    auto aligned16_ptr = [](const void * p) -> bool {
+        return p == nullptr || (((uintptr_t) p) & 15) == 0;
+    };
+    auto aligned4_stride = [](int64_t s) -> bool {
+        return (s & 3) == 0;
+    };
+    bool vec4_aligned = (S_v % 4 == 0) &&
+        aligned16_ptr(q_d) && aligned16_ptr(k_d) && aligned16_ptr(s_d) && aligned16_ptr(state_d) &&
+        aligned4_stride(sq1) && aligned4_stride(sq2) && aligned4_stride(sq3) &&
+        aligned4_stride(state_slot_stride);
+    if constexpr (KDA) {
+        vec4_aligned = vec4_aligned && aligned16_ptr(g_d);
+    }
+    if constexpr (replay) {
+        vec4_aligned = vec4_aligned &&
+            aligned16_ptr(rep.pk) && aligned4_stride(rep.sk1) && aligned4_stride(rep.sk2) && aligned4_stride(rep.sk3) &&
+            aligned16_ptr(rep.st[0]) && aligned4_stride(rep.st2[0]) && aligned4_stride(rep.st3[0]);
+        if constexpr (KDA) {
+            vec4_aligned = vec4_aligned &&
+                aligned16_ptr(rep.pgb) && aligned4_stride(rep.sg1) && aligned4_stride(rep.sg2) && aligned4_stride(rep.sg3);
+        }
+    }
+
     if constexpr (!KDA && !keep_rs_t) {
         if (prologue) {
             GGML_ASSERT(S_v == 128);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            if (vec4_aligned) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true, true>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true, false>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
             return;
         }
     }
     GGML_ASSERT(!prologue);
     switch (S_v) {
         case 16:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            if (vec4_aligned) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, true>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, false>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
             break;
         case 32:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            if (vec4_aligned) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, true>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, false>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
             break;
         case 64: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            if (vec4_aligned) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, true>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, false>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
             break;
         }
         case 128: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            if (vec4_aligned) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, true>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay, gdn_cols_per_warp, false, false>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
             break;
         }
         default:

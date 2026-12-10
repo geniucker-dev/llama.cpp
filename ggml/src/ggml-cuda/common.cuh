@@ -1403,6 +1403,7 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual void flush_deferred_frees() {}
 };
 
 template<typename T>
@@ -1488,6 +1489,8 @@ struct ggml_backend_cuda_context {
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    const void * active_capture_graph_key = nullptr;
+    bool         defer_graph_invalidation = false;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;

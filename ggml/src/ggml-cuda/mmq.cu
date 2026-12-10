@@ -15,36 +15,118 @@
 #include <unordered_map>
 
 namespace {
-struct qwen4_mmq_q8_1_cache {
+static inline size_t qwen4_mmq_tensor_span_bytes(const ggml_tensor * t) {
+    if (!t || ggml_is_empty(t)) return 0;
+    const int64_t blck = ggml_blck_size(t->type);
+    const int64_t n0_blocks = (t->ne[0] + blck - 1) / blck;
+    size_t max_off = n0_blocks > 1 ? (size_t) (n0_blocks - 1) * t->nb[0] : 0;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            max_off += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return max_off + ggml_type_size(t->type);
+}
+
+struct qwen4_mmq_dense_q8_cache {
     using key_t = std::array<int64_t, 14>;
-    bool                                        valid = false;
-    key_t                                       key   = {};
+    bool                                        valid   = false;
+    key_t                                       key     = {};
+    uintptr_t                                   data_lo = 0;
+    uintptr_t                                   data_hi = 0;
     std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc;
 
     char * find(const key_t & k) const {
         return (valid && key == k) ? alloc->get() : nullptr;
     }
     void clear() {
-        valid = false;
+        valid   = false;
+        data_lo = 0;
+        data_hi = 0;
         alloc.reset();
     }
-    void store(const key_t & k, std::unique_ptr<ggml_cuda_pool_alloc<char>> a) {
-        key   = k;
-        alloc = std::move(a);
-        valid = true;
+    void invalidate_range(uintptr_t lo, uintptr_t hi) {
+        if (valid && data_lo < hi && lo < data_hi) {
+            clear();
+        }
+    }
+    void store(const key_t & k, uintptr_t lo, uintptr_t hi, std::unique_ptr<ggml_cuda_pool_alloc<char>> a) {
+        key     = k;
+        data_lo = lo;
+        data_hi = hi;
+        alloc   = std::move(a);
+        valid   = true;
     }
 };
+
+// Indivisible routed Prefill bundle: ids_dst, tile_spec, neg_count, and scattered src1_q8_1
+// are always produced together and reused together so atomicAdd bucket ordering is 100% consistent.
+struct qwen4_mmq_moe_bundle_cache {
+    using key_t = std::array<int64_t, 17>;
+    bool      valid   = false;
+    key_t     key     = {};
+    uintptr_t src1_lo = 0;
+    uintptr_t src1_hi = 0;
+    uintptr_t ids_lo  = 0;
+    uintptr_t ids_hi  = 0;
+    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>>                  ids_dst;
+    std::unique_ptr<ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec>> tile_spec;
+    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>>                  neg_count;
+    std::unique_ptr<ggml_cuda_pool_alloc<char>>                     src1_q8_1;
+
+    bool matches(const key_t & k) const {
+        return valid && key == k;
+    }
+    void clear() {
+        valid   = false;
+        src1_lo = src1_hi = ids_lo = ids_hi = 0;
+        src1_q8_1.reset();
+        neg_count.reset();
+        tile_spec.reset();
+        ids_dst.reset();
+    }
+    void invalidate_range(uintptr_t lo, uintptr_t hi) {
+        if (!valid) return;
+        if ((src1_lo < hi && lo < src1_hi) || (ids_lo < hi && lo < ids_hi)) {
+            clear();
+        }
+    }
+    void store(const key_t & k, uintptr_t s_lo, uintptr_t s_hi, uintptr_t i_lo, uintptr_t i_hi,
+            std::unique_ptr<ggml_cuda_pool_alloc<int32_t>>                  a_ids_dst,
+            std::unique_ptr<ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec>> a_tile_spec,
+            std::unique_ptr<ggml_cuda_pool_alloc<int32_t>>                  a_neg_count,
+            std::unique_ptr<ggml_cuda_pool_alloc<char>>                     a_src1_q8_1) {
+        clear();
+        key       = k;
+        src1_lo   = s_lo;
+        src1_hi   = s_hi;
+        ids_lo    = i_lo;
+        ids_hi    = i_hi;
+        ids_dst   = std::move(a_ids_dst);
+        tile_spec = std::move(a_tile_spec);
+        neg_count = std::move(a_neg_count);
+        src1_q8_1 = std::move(a_src1_q8_1);
+        valid     = true;
+    }
+};
+
 std::mutex g_mmq_q8_mu;
-std::unordered_map<const ggml_backend_cuda_context *, qwen4_mmq_q8_1_cache> g_mmq_dense_q8_caches;
-std::unordered_map<const ggml_backend_cuda_context *, qwen4_mmq_q8_1_cache> g_mmq_moe_q8_caches;
+std::unordered_map<const ggml_backend_cuda_context *, qwen4_mmq_dense_q8_cache>   g_mmq_dense_q8_caches;
+std::unordered_map<const ggml_backend_cuda_context *, qwen4_mmq_moe_bundle_cache> g_mmq_moe_q8_caches;
 
 static bool qwen4_mmq_q8_cache_disabled() {
+#if defined(GGML_USE_VMM)
+    // VMM pool enforces strict LIFO free order; skip cross-op pool caching on VMM builds.
+    return true;
+#else
     static const bool off = [] {
         const char * e = std::getenv("MI50_QWEN4_NO_MMQ_Q8_CACHE");
         return e && strcmp(e, "1") == 0;
     }();
     return off;
+#endif
 }
+
 static inline const ggml_tensor * qwen4_mmq_view_root(const ggml_tensor * t) {
     while (t && t->view_src) {
         t = t->view_src;
@@ -55,13 +137,39 @@ static inline const ggml_tensor * qwen4_mmq_view_root(const ggml_tensor * t) {
 
 void qwen4_mmq_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry) {
     std::lock_guard<std::mutex> lk(g_mmq_q8_mu);
-    for (auto * map : { &g_mmq_dense_q8_caches, &g_mmq_moe_q8_caches }) {
-        auto it = map->find(ctx);
-        if (it != map->end()) {
+    {
+        auto it = g_mmq_dense_q8_caches.find(ctx);
+        if (it != g_mmq_dense_q8_caches.end()) {
             it->second.clear();
-            if (erase_entry) {
-                map->erase(it);
-            }
+            if (erase_entry) g_mmq_dense_q8_caches.erase(it);
+        }
+    }
+    {
+        auto it = g_mmq_moe_q8_caches.find(ctx);
+        if (it != g_mmq_moe_q8_caches.end()) {
+            it->second.clear();
+            if (erase_entry) g_mmq_moe_q8_caches.erase(it);
+        }
+    }
+}
+
+void qwen4_mmq_q8_1_cache_invalidate_range(const ggml_backend_cuda_context * ctx, const void * ptr, size_t nbytes) {
+    if (qwen4_mmq_q8_cache_disabled() || !ctx || !ptr || nbytes == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) ptr;
+    const uintptr_t hi = lo + nbytes;
+    std::lock_guard<std::mutex> lk(g_mmq_q8_mu);
+    {
+        auto it = g_mmq_dense_q8_caches.find(ctx);
+        if (it != g_mmq_dense_q8_caches.end()) {
+            it->second.invalidate_range(lo, hi);
+        }
+    }
+    {
+        auto it = g_mmq_moe_q8_caches.find(ctx);
+        if (it != g_mmq_moe_q8_caches.end()) {
+            it->second.invalidate_range(lo, hi);
         }
     }
 }
@@ -460,7 +568,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s12_in = src1->nb[2] / ts_src1;
         const int64_t s13_in = src1->nb[3] / ts_src1;
         const bool can_cache_dense = !use_native_fp4 && !qwen4_mmq_q8_cache_disabled() && nbytes_src1_q8_1 <= (32u << 20);
-        const qwen4_mmq_q8_1_cache::key_t dkey = {
+        const qwen4_mmq_dense_q8_cache::key_t dkey = {
             (int64_t) (uintptr_t) qwen4_mmq_view_root(src1), (int64_t) (uintptr_t) src1->data, (int64_t) src1->type,
             (int64_t) mmq_get_q8_1_ds_layout(src0->type),
             ne10, ne11, ne12, ne13, s11, s12_in, s13_in, ne10_padded, (int64_t) nbytes_src1_q8_1,
@@ -477,14 +585,17 @@ void ggml_cuda_mul_mat_q(
                 g_mmq_dense_q8_caches[&ctx].clear();
             }
         }
+        // Allocate src1_q8_1 before src1_scale so destruction is strictly reverse-order (LIFO/VMM safe).
+        if (!src1_q8_1_ptr) {
+            src1_q8_1_owned = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes_src1_q8_1);
+            src1_q8_1_ptr = src1_q8_1_owned->get();
+        }
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
 
-        if (!src1_q8_1_ptr) {
-            src1_q8_1_owned = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes_src1_q8_1);
-            src1_q8_1_ptr = src1_q8_1_owned->get();
+        if (src1_q8_1_owned) {
             if (use_native_fp4) {
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
@@ -498,8 +609,10 @@ void ggml_cuda_mul_mat_q(
             }
             CUDA_CHECK(cudaGetLastError());
             if (can_cache_dense) {
+                const uintptr_t lo = (uintptr_t) src1->data;
+                const uintptr_t hi = lo + qwen4_mmq_tensor_span_bytes(src1);
                 std::lock_guard<std::mutex> lk(g_mmq_q8_mu);
-                g_mmq_dense_q8_caches[&ctx].store(dkey, std::move(src1_q8_1_owned));
+                g_mmq_dense_q8_caches[&ctx].store(dkey, lo, hi, std::move(src1_q8_1_owned));
             }
         }
 
@@ -550,82 +663,118 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
-    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
-
     const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
-    {
-        GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
-        const int si1  = ids->nb[1] / ggml_element_size(ids);
-        const int sis1 = nb12 / nb11;
-
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
+    const int si1  = ids->nb[1] / ggml_element_size(ids);
+    const int sis1 = nb12 / nb11;
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
     const int64_t s11_in = src1->nb[1] / ts_src1;
     const int64_t s12_in = src1->nb[2] / ts_src1;
     const int64_t s13_in = src1->nb[3] / ts_src1;
-    const bool can_cache_moe = dedup_bcast && !use_native_fp4 && !qwen4_mmq_q8_cache_disabled();
-    const qwen4_mmq_q8_1_cache::key_t mkey = {
+
+    const bool can_cache_moe = dedup_bcast && !use_native_fp4 && !qwen4_mmq_q8_cache_disabled() &&
+        ggml_cuda_mm_ids_fast_eligible(ne02, ne12);
+    const qwen4_mmq_moe_bundle_cache::key_t mkey = {
         (int64_t) (uintptr_t) qwen4_mmq_view_root(src1), (int64_t) (uintptr_t) src1->data,
         (int64_t) (uintptr_t) qwen4_mmq_view_root(ids),  (int64_t) (uintptr_t) ids->data,
+        (int64_t) si1, (int64_t) sis1,
         (int64_t) src1->type, (int64_t) mmq_get_q8_1_ds_layout(src0->type),
-        ne02, ne10, ne12, n_expert_used, s12_in, ne10_padded, (int64_t) nbytes_src1_q8_1,
+        ne02, ne10, ne12, n_expert_used, s12_in, ne10_padded, (int64_t) J_best, (int64_t) nbytes_src1_q8_1,
         (int64_t) (uintptr_t) stream
     };
-    std::unique_ptr<ggml_cuda_pool_alloc<char>> src1_q8_1_owned;
-    char * src1_q8_1_ptr = nullptr;
+
+    int32_t *                  ids_dst_ptr   = nullptr;
+    ggml_cuda_mm_id_tile_spec * tile_spec_ptr = nullptr;
+    const int32_t *            neg_count_ptr = nullptr;
+    char *                     src1_q8_1_ptr = nullptr;
+    bool                       moe_cache_hit = false;
+
     {
         std::lock_guard<std::mutex> lk(g_mmq_q8_mu);
+        auto & mc = g_mmq_moe_q8_caches[&ctx];
+        if (can_cache_moe && mc.matches(mkey)) {
+            ids_dst_ptr   = mc.ids_dst->get();
+            tile_spec_ptr = mc.tile_spec->get();
+            neg_count_ptr = mc.neg_count->get();
+            src1_q8_1_ptr = mc.src1_q8_1->get();
+            moe_cache_hit = true;
+        } else {
+            mc.clear();
+        }
+    }
+
+    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>>                  ids_dst_owned;
+    std::unique_ptr<ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec>> tile_spec_owned;
+    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>>                  neg_count_owned;
+    std::unique_ptr<ggml_cuda_pool_alloc<char>>                     src1_q8_1_owned;
+    ggml_cuda_pool_alloc<float>                                     src1_scale(ctx.pool());
+
+    if (moe_cache_hit) {
+        // Reuse the exact (ids_dst, tile_spec, src1_q8_1) bundle together; only zero skipped (-1) dst rows if any exist.
+        ggml_cuda_mm_ids_zero_skipped((const int32_t *) ids->data, neg_count_ptr, dst_d,
+            ne12, n_expert_used, si1, ne0, s1, s2, stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        ids_dst_owned   = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool(), ne_get_rows + J_best - 1);
+        tile_spec_owned = std::make_unique<ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec>>(ctx.pool(), ntj);
         if (can_cache_moe) {
-            src1_q8_1_ptr = g_mmq_moe_q8_caches[&ctx].find(mkey);
+            neg_count_owned = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool(), 1);
         }
-        if (!src1_q8_1_ptr) {
-            g_mmq_moe_q8_caches[&ctx].clear();
-        }
-    }
-    ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
-    if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
-        src1_scale.alloc(ne12*n_expert_used + J_best-1); // Needs to be padded for unconditional memory access.
-    }
-
-    const int64_t ne11_flat = ne12*n_expert_used;
-    const int64_t ne12_flat = 1;
-    const int64_t ne13_flat = 1;
-
-    if (!src1_q8_1_ptr) {
         src1_q8_1_owned = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes_src1_q8_1);
+        ids_dst_ptr   = ids_dst_owned->get();
+        tile_spec_ptr = tile_spec_owned->get();
         src1_q8_1_ptr = src1_q8_1_owned->get();
-        if (use_native_fp4) {
-            static constexpr size_t align_float8 = 32;
-            const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
-            if (dedup_bcast) {
-                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10,
+        int32_t * neg_count_wr = neg_count_owned ? neg_count_owned->get() : nullptr;
+
+        if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
+            src1_scale.alloc(ne12*n_expert_used + J_best - 1); // Needs to be padded for unconditional memory access.
+        }
+
+        {
+            ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+            ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst_ptr, tile_spec_ptr,
+                ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast,
+                dst_d, ne0, s1, s2, stream, &ctx.pool(), neg_count_wr);
+            CUDA_CHECK(cudaGetLastError());
+
+            const int64_t ne11_flat = ne12*n_expert_used;
+            const int64_t ne12_flat = 1;
+            const int64_t ne13_flat = 1;
+
+            if (use_native_fp4) {
+                static constexpr size_t align_float8 = 32;
+                const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
+                if (dedup_bcast) {
+                    quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10,
+                                            /*stride_token=*/s12_in, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+                } else {
+                    quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11_in, s12_in, s13_in,
+                                            ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                }
+            } else if (dedup_bcast) {
+                quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10,
                                         /*stride_token=*/s12_in, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
-                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11_in, s12_in, s13_in,
-                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10, s11_in, s12_in, s13_in,
+                                       ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
-        } else if (dedup_bcast) {
-            quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10,
-                                    /*stride_token=*/s12_in, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
-        } else {
-            quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10, s11_in, s12_in, s13_in,
-                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+            CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaGetLastError());
+
         if (can_cache_moe) {
+            const uintptr_t s_lo = (uintptr_t) src1->data;
+            const uintptr_t s_hi = s_lo + qwen4_mmq_tensor_span_bytes(src1);
+            const uintptr_t i_lo = (uintptr_t) ids->data;
+            const uintptr_t i_hi = i_lo + qwen4_mmq_tensor_span_bytes(ids);
             std::lock_guard<std::mutex> lk(g_mmq_q8_mu);
-            g_mmq_moe_q8_caches[&ctx].store(mkey, std::move(src1_q8_1_owned));
+            g_mmq_moe_q8_caches[&ctx].store(mkey, s_lo, s_hi, i_lo, i_hi,
+                std::move(ids_dst_owned), std::move(tile_spec_owned), std::move(neg_count_owned), std::move(src1_q8_1_owned));
         }
     }
 
@@ -636,7 +785,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1_ptr, ids_dst.get(), tile_spec.get(), dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1_ptr, ids_dst_ptr, tile_spec_ptr, dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,

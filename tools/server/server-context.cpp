@@ -3900,6 +3900,11 @@ private:
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
+                        if (use_ckpt_tgt || use_ckpt_dft || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                            common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec);
+                        } else {
+                            slot.spec_ckpt.data_spec.clear();
+                        }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
@@ -3943,13 +3948,19 @@ private:
             if (ctx_dft) {
                 if (use_ckpt_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    if (!ckpt.data_spec.empty()) {
+                        common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+                    }
                 }
 
                 // For single-step MTP (n_max==1), draft() only evaluated the already-accepted id_last at ckpt.pos_max + 1.
                 // Keep that KV cell so the next round doesn't have to re-evaluate id_last.
+                const llama_pos draft_pos0 = common_speculative_get_draft_params(spec.get(), slot.id).pos0;
                 const bool keep_accepted_pos = !use_ckpt_dft && model_dft &&
                     llama_model_n_layer_nextn(model_dft) == 1 &&
-                    slot.get_n_draft_max() == 1 && draft.size() <= 1;
+                    common_speculative_n_max(spec.get()) == 1 &&
+                    draft_pos0 == ckpt.pos_max + 1 &&
+                    draft.size() <= 1;
                 const llama_pos rm_from = keep_accepted_pos ? ckpt.pos_max + 2 : ckpt.pos_max + 1;
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
@@ -4982,6 +4993,9 @@ private:
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        }
+                        if (!ckpt.data_spec.empty()) {
+                            common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);

@@ -269,12 +269,12 @@ struct qwen4_moe_dev_cpu_pool {
                     if (item + 1 < r1 && r + 1 < n_ff) {
                         const uint8_t * wg_n = wg + lw.nb1[0];
                         const uint8_t * wu_n = wu + lw.nb1[1];
-                        _mm_prefetch((const char *) wg_n,       _MM_HINT_T0);
-                        _mm_prefetch((const char *) (wg_n + 256), _MM_HINT_T0);
-                        _mm_prefetch((const char *) (wg_n + 512), _MM_HINT_T0);
-                        _mm_prefetch((const char *) wu_n,       _MM_HINT_T0);
-                        _mm_prefetch((const char *) (wu_n + 256), _MM_HINT_T0);
-                        _mm_prefetch((const char *) (wu_n + 512), _MM_HINT_T0);
+                        _mm_prefetch((const char *) wg_n, _MM_HINT_T0);
+                        if (lw.nb1[0] > 256) _mm_prefetch((const char *) (wg_n + 256), _MM_HINT_T0);
+                        if (lw.nb1[0] > 512) _mm_prefetch((const char *) (wg_n + 512), _MM_HINT_T0);
+                        _mm_prefetch((const char *) wu_n, _MM_HINT_T0);
+                        if (lw.nb1[1] > 256) _mm_prefetch((const char *) (wu_n + 256), _MM_HINT_T0);
+                        if (lw.nb1[1] > 512) _mm_prefetch((const char *) (wu_n + 512), _MM_HINT_T0);
                     }
 #endif
                     for (uint32_t m = mask; m; m &= m - 1) {
@@ -324,8 +324,8 @@ struct qwen4_moe_dev_cpu_pool {
 #if defined(__x86_64__) || defined(_M_X64)
                     if (item + 2 < r1 && r + 2 < n_embd) {
                         const uint8_t * wd_n = wd + 2 * lw.nb1[2];
-                        _mm_prefetch((const char *) wd_n,       _MM_HINT_T0);
-                        _mm_prefetch((const char *) (wd_n + 256), _MM_HINT_T0);
+                        _mm_prefetch((const char *) wd_n, _MM_HINT_T0);
+                        if (lw.nb1[2] > 256) _mm_prefetch((const char *) (wd_n + 256), _MM_HINT_T0);
                     }
 #endif
                     for (uint32_t m = mask; m; m &= m - 1) {

@@ -858,7 +858,13 @@ static __device__ __forceinline__ void qwen4_store_q8_1_from_f4(
     const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
     const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
     int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#if defined(GGML_USE_HIP)
     sum = warp_reduce_sum<8>(sum);
+#else
+    sum += ggml_cuda_shfl_xor(sum, 4, 8);
+    sum += ggml_cuda_shfl_xor(sum, 2, 8);
+    sum += ggml_cuda_shfl_xor(sum, 1, 8);
+#endif
     const int32_t packed =
         ((int32_t) (uint8_t) q0) |
         (((int32_t) (uint8_t) q1) << 8) |
@@ -871,8 +877,8 @@ static __device__ __forceinline__ void qwen4_store_q8_1_from_f4(
 }
 
 static __global__ void rms_norm_mul_f32_2048_q8_1(
-        const float * __restrict__ x, const float * __restrict__ mul,
-        float * __restrict__ dst, block_q8_1 * __restrict__ dst_q8_1,
+        const float * x, const float * mul,
+        float * dst, block_q8_1 * __restrict__ dst_q8_1,
         const int64_t stride_row, const float eps) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x; // 0..511 (512 float4 = 2048 floats)

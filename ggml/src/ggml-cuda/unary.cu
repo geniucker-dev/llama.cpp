@@ -339,7 +339,7 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
 
 template <float (*op)(float)>
 static __global__ void unary_gated_op_kernel_f32_vec4_contig(
-        const float4 * __restrict__ x, const float4 * __restrict__ g, float4 * __restrict__ dst, const int64_t k4) {
+        const float4 * x, const float4 * g, float4 * dst, const int64_t k4) {
     const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
     if (i >= k4) {
         return;
@@ -355,7 +355,7 @@ static __global__ void unary_gated_op_kernel_f32_vec4_contig(
 
 template <float (*op)(float)>
 static __global__ void unary_gated_op_kernel_f32_vec4_strided(
-        const float4 * __restrict__ x, const float4 * __restrict__ g, float4 * __restrict__ dst,
+        const float4 * x, const float4 * g, float4 * dst,
         const uint32_t k4, const uint3 n4_fd, const uint32_t o0_4, const uint32_t o1_4) {
     const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= k4) {
@@ -389,7 +389,13 @@ static __device__ __forceinline__ void qwen4_unary_store_q8_1_from_f4(
     const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
     const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
     int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#if defined(GGML_USE_HIP)
     sum = warp_reduce_sum<8>(sum);
+#else
+    sum += ggml_cuda_shfl_xor(sum, 4, 8);
+    sum += ggml_cuda_shfl_xor(sum, 2, 8);
+    sum += ggml_cuda_shfl_xor(sum, 1, 8);
+#endif
     const int32_t packed =
         ((int32_t) (uint8_t) q0) |
         (((int32_t) (uint8_t) q1) << 8) |
@@ -403,8 +409,8 @@ static __device__ __forceinline__ void qwen4_unary_store_q8_1_from_f4(
 
 template <float (*op)(float)>
 static __global__ void unary_gated_op_kernel_f32_vec4_contig_q8_1(
-        const float4 * __restrict__ x, const float4 * __restrict__ g,
-        float4 * __restrict__ dst, block_q8_1 * __restrict__ dst_q8_1, const int64_t k4) {
+        const float4 * x, const float4 * g,
+        float4 * dst, block_q8_1 * __restrict__ dst_q8_1, const int64_t k4) {
     const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
     if (i >= k4) {
         return;
@@ -418,8 +424,8 @@ static __global__ void unary_gated_op_kernel_f32_vec4_contig_q8_1(
 
 template <float (*op)(float)>
 static __global__ void unary_gated_op_kernel_f32_vec4_strided_q8_1(
-        const float4 * __restrict__ x, const float4 * __restrict__ g,
-        float4 * __restrict__ dst, block_q8_1 * __restrict__ dst_q8_1,
+        const float4 * x, const float4 * g,
+        float4 * dst, block_q8_1 * __restrict__ dst_q8_1,
         const uint32_t k4, const uint3 n4_fd, const uint32_t o0_4, const uint32_t o1_4) {
     const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= k4) {
@@ -436,14 +442,21 @@ static __global__ void unary_gated_op_kernel_f32_vec4_strided_q8_1(
 }
 
 template <float (*op)(float), typename T>
-static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream, block_q8_1 * dst_q8_1 = nullptr) {
+static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream,
+        ggml_backend_cuda_context * ctx_q8 = nullptr, const ggml_tensor * dst_q8_tensor = nullptr) {
     if constexpr (std::is_same<T, float>::value) {
         if (k > 0 && (k & 3) == 0 && (n & 3) == 0 && (o0 & 3) == 0 && (o1 & 3) == 0 &&
                 (uintptr_t(x) & 15) == 0 && (uintptr_t(g) & 15) == 0 && (uintptr_t(dst) & 15) == 0) {
             const int64_t k4 = k >> 2;
             const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+            auto try_prealloc_q8 = [&]() -> block_q8_1 * {
+                if (ctx_q8 && dst_q8_tensor && (k4 & 7) == 0 && k <= 32768 && (k % MATRIX_ROW_PADDING) == 0 && ggml_is_contiguous(dst_q8_tensor)) {
+                    return (block_q8_1 *) qwen4_q8_1_cache_prealloc_contig(*ctx_q8, dst_q8_tensor, stream);
+                }
+                return nullptr;
+            };
             if (o0 == n && o1 == n) {
-                if (dst_q8_1 && (k4 & 7) == 0) {
+                if (block_q8_1 * dst_q8_1 = try_prealloc_q8()) {
                     unary_gated_op_kernel_f32_vec4_contig_q8_1<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                         (const float4 *) x, (const float4 *) g, (float4 *) dst, dst_q8_1, k4);
                 } else {
@@ -454,7 +467,7 @@ static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k,
             }
             if (k4 <= INT32_MAX && (n >> 2) > 0 && (n >> 2) <= INT32_MAX) {
                 const uint3 n4_fd = init_fastdiv_values(uint32_t(n >> 2));
-                if (dst_q8_1 && (k4 & 7) == 0) {
+                if (block_q8_1 * dst_q8_1 = try_prealloc_q8()) {
                     unary_gated_op_kernel_f32_vec4_strided_q8_1<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                         (const float4 *) x, (const float4 *) g, (float4 *) dst, dst_q8_1,
                         uint32_t(k4), n4_fd, uint32_t(o0 >> 2), uint32_t(o1 >> 2));
@@ -885,13 +898,9 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
-        block_q8_1 * q8_ptr = nullptr;
-        if (k <= 32768 && (k % MATRIX_ROW_PADDING) == 0 && ggml_is_contiguous(mul_node)) {
-            q8_ptr = (block_q8_1 *) qwen4_q8_1_cache_prealloc_contig(ctx, mul_node, stream);
-        }
         unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream, q8_ptr);
+                             unary_stride / sizeof(float), other_stride / sizeof(float), stream, &ctx, mul_node);
     }
 }
 

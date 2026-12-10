@@ -545,6 +545,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     };
 
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
+    std::vector<ggml_cuda_buffer> deferred_frees;
     size_t pool_size = 0;
 
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
@@ -568,11 +569,29 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 b.size = 0;
             }
         }
+        for (ggml_cuda_buffer & b : deferred_frees) {
+            if (b.ptr != nullptr) {
+                CUDA_CHECK(cudaFree(b.ptr));
+                pool_size -= b.size;
+            }
+        }
+        deferred_frees.clear();
     }
 
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
+        if (ctx.active_capture_graph_key != nullptr) {
+            for (auto it = ctx.cuda_graphs.begin(); it != ctx.cuda_graphs.end(); ) {
+                if (it->first != ctx.active_capture_graph_key) {
+                    it = ctx.cuda_graphs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            ctx.defer_graph_invalidation = true;
+            return;
+        }
         int n_captured = 0;
         for (const auto & [key, graph] : ctx.cuda_graphs) {
             n_captured += graph->instances.size();
@@ -582,6 +601,34 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         ctx.cuda_graphs.clear();
 #endif // USE_CUDA_GRAPH
+    }
+
+    void flush_deferred_frees() override {
+        const bool need_free = !deferred_frees.empty();
+#ifdef USE_CUDA_GRAPH
+        const bool need_inv = need_free || ctx.defer_graph_invalidation;
+#else
+        const bool need_inv = false;
+#endif
+        if (need_free || need_inv) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream(device, 0)));
+        }
+        if (need_free) {
+            for (ggml_cuda_buffer & b : deferred_frees) {
+                if (b.ptr != nullptr) {
+                    CUDA_CHECK(cudaFree(b.ptr));
+                    pool_size -= b.size;
+                }
+            }
+            deferred_frees.clear();
+        }
+#ifdef USE_CUDA_GRAPH
+        if (need_inv) {
+            ctx.defer_graph_invalidation = false;
+            invalidate_cuda_graphs();
+        }
+#endif
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -627,7 +674,12 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
-        if (err == cudaErrorMemoryAllocation) {
+#ifdef USE_CUDA_GRAPH
+        const bool capturing = ctx.active_capture_graph_key != nullptr;
+#else
+        const bool capturing = false;
+#endif
+        if (err == cudaErrorMemoryAllocation && !capturing) {
             (void)cudaGetLastError();
             const size_t cached_bytes = pool_size;
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
@@ -659,6 +711,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 return;
             }
         }
+#ifdef USE_CUDA_GRAPH
+        if (ctx.active_capture_graph_key != nullptr) {
+            deferred_frees.push_back({ ptr, size });
+            ctx.defer_graph_invalidation = true;
+            return;
+        }
+#endif
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
@@ -889,7 +948,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     last_graph_use_time = time_now;
 
     // Sweep every 5s during active use, evicting graphs unused for at least 10s.
-    if (time_now >= next_graph_eviction_time) {
+    // Never synchronize or evict while stream capture is active.
+    if (active_capture_graph_key == nullptr && time_now >= next_graph_eviction_time) {
         next_graph_eviction_time = time_now + 5'000'000;
         bool synced = false;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
@@ -912,8 +972,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
 #ifdef GGML_USE_HIP
-        // Bound multi-shape HIP graph cache to 16 entries, evicting LRU safely.
-        if (cuda_graphs.size() >= 16) {
+        // Bound multi-shape HIP graph cache to 16 entries, evicting LRU safely (deferred if capturing).
+        if (active_capture_graph_key == nullptr && cuda_graphs.size() >= 16) {
             auto oldest = cuda_graphs.end();
             for (auto cand = cuda_graphs.begin(); cand != cuda_graphs.end(); ++cand) {
                 if (oldest == cuda_graphs.end() || cand->second->last_used_time < oldest->second->last_used_time) {
@@ -1027,6 +1087,50 @@ static std::atomic<int> ggml_cuda_lock_counter;
 
 extern void qwen4_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry);
 extern void qwen4_mmq_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry);
+extern void qwen4_mmq_q8_1_cache_invalidate_range(const ggml_backend_cuda_context * ctx, const void * ptr, size_t nbytes);
+
+static inline size_t qwen4_cuda_tensor_span_bytes(const ggml_tensor * t) {
+    if (!t || ggml_is_empty(t)) return 0;
+    const int64_t blck = ggml_blck_size(t->type);
+    const int64_t n0_blocks = (t->ne[0] + blck - 1) / blck;
+    size_t max_off = n0_blocks > 1 ? (size_t) (n0_blocks - 1) * t->nb[0] : 0;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            max_off += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return max_off + ggml_type_size(t->type);
+}
+
+static inline void qwen4_cuda_invalidate_tensor_range(
+        const ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * t, uint64_t skip_newer_than = UINT64_MAX) {
+    if (t && t->data) {
+        const size_t nbytes = qwen4_cuda_tensor_span_bytes(t);
+        qwen4_q8_1_cache_invalidate_range(cuda_ctx, t->data, nbytes, skip_newer_than);
+        qwen4_mmq_q8_1_cache_invalidate_range(cuda_ctx, t->data, nbytes);
+    }
+}
+
+static inline void qwen4_cuda_invalidate_node_writes(
+        const ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node, uint64_t skip_newer_than = UINT64_MAX) {
+    if (!node) return;
+    qwen4_cuda_invalidate_tensor_range(cuda_ctx, node, skip_newer_than);
+    switch (node->op) {
+        case GGML_OP_CPY:
+            qwen4_cuda_invalidate_tensor_range(cuda_ctx, node->src[1], skip_newer_than);
+            break;
+        case GGML_OP_OPT_STEP_SGD:
+            qwen4_cuda_invalidate_tensor_range(cuda_ctx, node->src[0], skip_newer_than);
+            break;
+        case GGML_OP_OPT_STEP_ADAMW:
+            qwen4_cuda_invalidate_tensor_range(cuda_ctx, node->src[0], skip_newer_than);
+            qwen4_cuda_invalidate_tensor_range(cuda_ctx, node->src[2], skip_newer_than);
+            qwen4_cuda_invalidate_tensor_range(cuda_ctx, node->src[3], skip_newer_than);
+            break;
+        default:
+            break;
+    }
+}
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     qwen4_q8_1_cache_clear(this, true);
@@ -2179,10 +2283,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
         static const bool vega20_bf16_hb = [] {
             const char * v = std::getenv("MI50_BF16_PREFILL_HB");
-            return !v || v[0] != '0';
+            return v && v[0] == '1';
         }();
         if (cc == GGML_CUDA_CC_VEGA20 && vega20_bf16_hb && src1->ne[1] > 32) {
-            // MI50 (gfx906) has 26.8 TFLOP/s v_pk_fma_f16 (CUBLAS_COMPUTE_16F) vs ~4.5 TFLOP/s SGEMM.
+            // Opt-in fast FP16 path on MI50 (gfx906) for validated BF16 workloads within FP16 dynamic range.
             compute_type = GGML_TYPE_F16;
         } else if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
             compute_type = GGML_TYPE_F32;
@@ -3398,7 +3502,12 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+static void ggml_cuda_graph_evaluate_and_capture(
+        ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required
+#ifdef USE_CUDA_GRAPH
+        , ggml_cuda_graph * graph
+#endif
+) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -3410,7 +3519,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool                         should_launch_concurrent_events = false;
 
 #ifdef USE_CUDA_GRAPH
-    ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
@@ -3556,6 +3664,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                const uint64_t q8_gen_before = qwen4_q8_1_cache_prealloc_gen(cuda_ctx);
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -3564,6 +3673,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        qwen4_cuda_invalidate_node_writes(cuda_ctx, cgraph->nodes[j], q8_gen_before);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3590,6 +3702,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                qwen4_cuda_invalidate_node_writes(cuda_ctx, node);
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -3613,6 +3726,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
+            cuda_ctx->active_capture_graph_key = nullptr;
+            for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+                for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                    if (cuda_ctx->pools[d][s]) {
+                        cuda_ctx->pools[d][s]->flush_deferred_frees();
+                    }
+                }
+            }
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -3630,7 +3751,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
 #else
-        GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
@@ -3713,9 +3833,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+#ifdef USE_CUDA_GRAPH
+        cuda_ctx->active_capture_graph_key = graph_key;
+#endif
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+#ifdef USE_CUDA_GRAPH
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, use_cuda_graph ? graph : nullptr);
+#else
+    GGML_UNUSED(graph_key);
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required);
+#endif
     qwen4_q8_1_cache_clear(cuda_ctx, false);
     qwen4_mmq_q8_1_cache_clear(cuda_ctx, false);
 

@@ -2728,7 +2728,7 @@ static bool ggml_cuda_match_qwen4_shexp_gate(
     }
     const ggml_tensor * ffn_shexp = (mul->src[0] == sig) ? mul->src[1] : (mul->src[1] == sig ? mul->src[0] : nullptr);
     const ggml_tensor * moe_out   = (add->src[0] == mul) ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
-    if (!ffn_shexp || !moe_out) {
+    if (!ffn_shexp || !moe_out || ffn_shexp == sig || moe_out == mul) {
         return false;
     }
     const ggml_tensor * w_gate = mm->src[0];
@@ -2765,7 +2765,7 @@ static int ggml_cuda_try_fuse_qwen4_shexp_gate(
     }
     const bool shexp_inplace = dst->data == ffn_shexp->data && ggml_are_same_stride(dst, ffn_shexp);
     const bool moe_inplace   = dst->data == moe_out->data   && ggml_are_same_stride(dst, moe_out);
-    if (ggml_cuda_tensors_overlap(dst, cur) ||
+    if (ggml_cuda_tensors_overlap(dst, w_gate) || ggml_cuda_tensors_overlap(dst, cur) ||
             (!shexp_inplace && ggml_cuda_tensors_overlap(dst, ffn_shexp)) ||
             (!moe_inplace   && ggml_cuda_tensors_overlap(dst, moe_out))) {
         return 0;
@@ -2853,8 +2853,8 @@ static int ggml_cuda_try_fuse_qwen4_hc_down_silu(
     if (xn->ne[1] < 1 || xn->ne[1] > 8 || !dst_silu->data || (dst_scale && !dst_scale->data)) {
         return 0;
     }
-    if (ggml_cuda_tensors_overlap(dst_silu, xn) ||
-            (dst_scale && (ggml_cuda_tensors_overlap(dst_scale, xn) || ggml_cuda_tensors_overlap(dst_scale, dst_silu)))) {
+    if (ggml_cuda_tensors_overlap(dst_silu, w) || ggml_cuda_tensors_overlap(dst_silu, xn) ||
+            (dst_scale && (ggml_cuda_tensors_overlap(dst_scale, w) || ggml_cuda_tensors_overlap(dst_scale, xn) || ggml_cuda_tensors_overlap(dst_scale, dst_silu)))) {
         return 0;
     }
     const float sc = ggml_get_op_params_f32(graph->nodes[i + 1], 0);
@@ -2918,7 +2918,7 @@ static int ggml_cuda_try_fuse_qwen4_hc_up_pre(
     const ggml_tensor * lo    = mm->src[1];
     const ggml_tensor * xn_3d = pre->src[0];
     if (pre->ne[1] < 1 || pre->ne[1] > 8 || !pre->data ||
-            ggml_cuda_tensors_overlap(pre, lo) || ggml_cuda_tensors_overlap(pre, xn_3d)) {
+            ggml_cuda_tensors_overlap(pre, w_up) || ggml_cuda_tensors_overlap(pre, lo) || ggml_cuda_tensors_overlap(pre, xn_3d)) {
         return 0;
     }
     const float sc = ggml_get_op_params_f32(pre, 0);
@@ -3777,21 +3777,26 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
 #if defined(GGML_USE_HIP)
         if (const int n = ggml_cuda_match_qwen4_hc_down_silu(cuda_ctx, cgraph, i)) {
+            ggml_tensor * w  = cgraph->nodes[i]->src[0];
             ggml_tensor * xn = cgraph->nodes[i]->src[1];
             if (n == 4) {
+                params->add_alloc_dep(params->user_data, w,  cgraph->nodes[i + 1]);
                 params->add_alloc_dep(params->user_data, xn, cgraph->nodes[i + 1]);
             }
+            params->add_alloc_dep(params->user_data, w,  cgraph->nodes[i + n - 1]);
             params->add_alloc_dep(params->user_data, xn, cgraph->nodes[i + n - 1]);
             i += n - 1;
             continue;
         }
         if (ggml_cuda_match_qwen4_hc_up_pre(cuda_ctx, cgraph, i)) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);
             params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[i + 2]);
             i += 2;
             continue;
         }
         const ggml_tensor * shexp_t = nullptr;
         if (ggml_cuda_match_qwen4_shexp_gate(cuda_ctx, cgraph, i, &shexp_t)) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 3]);
             params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[i + 3]);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(shexp_t), cgraph->nodes[i + 3]);
             i += 3;

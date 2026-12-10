@@ -1698,9 +1698,9 @@ bool ggml_cuda_mmvf_bf16_hc_up_pre(
 static __global__ void __launch_bounds__(512) qwen4_shexp_gate_mul_add_f32(
         const float * __restrict__ w_gate,
         const float * __restrict__ cur,
-        const float * __restrict__ ffn_shexp,
-        const float * __restrict__ moe_out,
-        float * __restrict__ dst,
+        const float * ffn_shexp,
+        const float * moe_out,
+        float * dst,
         const int n_embd,
         const int stride_cur,
         const int stride_shexp,
@@ -1743,9 +1743,9 @@ static __global__ void __launch_bounds__(512) qwen4_shexp_gate_mul_add_f32(
     __syncthreads();
 
     const float g = smem[0];
-    const float4 * __restrict__ s4 = reinterpret_cast<const float4 *>(ffn_shexp + int64_t(t) * stride_shexp);
-    const float4 * __restrict__ m4 = reinterpret_cast<const float4 *>(moe_out + int64_t(t) * stride_moe);
-    float4 * __restrict__ d4 = reinterpret_cast<float4 *>(dst + int64_t(t) * stride_dst);
+    const float4 * s4 = reinterpret_cast<const float4 *>(ffn_shexp + int64_t(t) * stride_shexp);
+    const float4 * m4 = reinterpret_cast<const float4 *>(moe_out + int64_t(t) * stride_moe);
+    float4 * d4 = reinterpret_cast<float4 *>(dst + int64_t(t) * stride_dst);
     for (int j = tid; j < n_f4; j += 512) {
         const float4 s = s4[j];
         const float4 m = m4[j];

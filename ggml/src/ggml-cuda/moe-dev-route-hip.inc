@@ -82,6 +82,8 @@ __global__ void qwen4_moe_dev_route_kernel(
     qwen4_moe_dev_layer_slot * slot = &d_shared->layers[layer_idx];
 
     __shared__ uint64_t s_miss_mask;
+    __shared__ uint32_t s_miss_lo;
+    __shared__ uint32_t s_miss_hi;
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_n_unique;
     __shared__ int32_t  s_ids[QWEN4_MOE_DEV_MAX_SLOTS];
@@ -90,7 +92,7 @@ __global__ void qwen4_moe_dev_route_kernel(
     __shared__ uint32_t s_u_mask[QWEN4_MOE_DEV_MAX_SLOTS];
     __shared__ int32_t  s_u_out[QWEN4_MOE_DEV_MAX_SLOTS][QWEN4_MOE_DEV_MAX_ROWS];
 
-    const int32_t total = n_rows * QWEN4_MOE_DEV_TOP_K; // <= 64 (fits in warp 0)
+    const int32_t total = n_rows * QWEN4_MOE_DEV_TOP_K; // <= 64 (1 wave on wave64, 2 waves on wave32)
     if (tid < 64) {
         bool is_miss = false;
         if (tid < total) {
@@ -107,8 +109,28 @@ __global__ void qwen4_moe_dev_route_kernel(
             // Coalesced parallel PCIe write of route_ids (1 transaction instead of 16 serial)
             slot->route_ids[tid] = e;
         }
-        const uint64_t miss_mask = __ballot(is_miss);
+        if constexpr (ggml_cuda_get_physical_warp_size() == 64) {
+            const uint64_t miss_mask = __ballot(is_miss);
+            if (tid == 0) {
+                const uint32_t seq = ++(*d_seq);
+                s_seq = seq;
+                s_miss_mask = miss_mask;
+                d_shared->route_nrows[layer_idx] = (uint32_t) n_rows;
+                d_shared->route_seqs[layer_idx]  = seq;
+                if (miss_mask == 0ull) {
+                    *d_last_n_miss = 0u;
+                }
+            }
+        } else {
+            const uint32_t wmask = (uint32_t) __ballot(is_miss);
+            if (tid == 0)  s_miss_lo = wmask;
+            if (tid == 32) s_miss_hi = wmask;
+        }
+    }
+    __syncthreads();
+    if constexpr (ggml_cuda_get_physical_warp_size() != 64) {
         if (tid == 0) {
+            const uint64_t miss_mask = (uint64_t) s_miss_lo | ((uint64_t) s_miss_hi << 32);
             const uint32_t seq = ++(*d_seq);
             s_seq = seq;
             s_miss_mask = miss_mask;
@@ -118,20 +140,27 @@ __global__ void qwen4_moe_dev_route_kernel(
                 *d_last_n_miss = 0u;
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (s_miss_mask == 0ull) {
         return;
     }
 
-    // Overlap: warps 1..3 (192 threads) vector-copy act[total_f] via float4 while warp 0 thread 0 builds miss tables.
+    // Overlap: threads 64..255 (192 threads) copy act[total_f] while thread 0 builds miss tables.
     if (tid >= 64) {
-        const int32_t total_f4 = (n_rows * n_embd) >> 2;
-        const float4 * __restrict__ src4 = reinterpret_cast<const float4 *>(d_cur);
-        float4 * __restrict__ dst4 = reinterpret_cast<float4 *>(slot->act);
-        for (int32_t j = tid - 64; j < total_f4; j += 192) {
-            dst4[j] = src4[j];
+        const int32_t total_f = n_rows * n_embd;
+        if ((total_f & 3) == 0 && ((uintptr_t) d_cur & 15) == 0 && ((uintptr_t) slot->act & 15) == 0) {
+            const int32_t total_f4 = total_f >> 2;
+            const float4 * __restrict__ src4 = reinterpret_cast<const float4 *>(d_cur);
+            float4 * __restrict__ dst4 = reinterpret_cast<float4 *>(slot->act);
+            for (int32_t j = tid - 64; j < total_f4; j += 192) {
+                dst4[j] = src4[j];
+            }
+        } else {
+            for (int32_t j = tid - 64; j < total_f; j += 192) {
+                slot->act[j] = d_cur[j];
+            }
         }
     } else if (tid == 0) {
         for (int32_t idx = 0; idx < total; ++idx) {
@@ -221,11 +250,19 @@ __global__ void qwen4_moe_dev_merge_kernel(
     }
     __syncthreads();
 
-    const float4 * __restrict__ src4 = reinterpret_cast<const float4 *>(&slot->cpu_out[out_i * n_embd]);
-    float4 * __restrict__ dst4 = reinterpret_cast<float4 *>(&d_experts[slot_idx * n_embd]);
-    const int32_t n_f4 = n_embd >> 2;
-    for (int32_t j = tid; j < n_f4; j += blockDim.x) {
-        dst4[j] = src4[j];
+    const float * __restrict__ src = &slot->cpu_out[out_i * n_embd];
+    float * __restrict__ dst = &d_experts[slot_idx * n_embd];
+    if ((n_embd & 3) == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+        const float4 * __restrict__ src4 = reinterpret_cast<const float4 *>(src);
+        float4 * __restrict__ dst4 = reinterpret_cast<float4 *>(dst);
+        const int32_t n_f4 = n_embd >> 2;
+        for (int32_t j = tid; j < n_f4; j += blockDim.x) {
+            dst4[j] = src4[j];
+        }
+    } else {
+        for (int32_t j = tid; j < n_embd; j += blockDim.x) {
+            dst[j] = src[j];
+        }
     }
 }
 

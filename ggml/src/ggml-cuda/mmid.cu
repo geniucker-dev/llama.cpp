@@ -291,13 +291,6 @@ static void launch_mm_ids_helper(
          dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
 }
 
-void ggml_cuda_launch_mm_ids_helper(
-        const int32_t * __restrict__ ids,
-        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
-        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse,
-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream);
-
 #if defined(GGML_USE_HIP)
 // O(n_tokens * n_expert_used) counting-sort mm_ids_helper for MI50/gfx906 Prefill.
 // Stock mm_ids_helper is O(n_experts * n_tokens * n_expert_used) with 32 KB LDS/block (~1.83 ms at 8192 tokens).
@@ -336,6 +329,7 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_count_kernel(
 static __global__ void __launch_bounds__(256) mm_ids_fast_prefix_tiles_kernel(
         int32_t * __restrict__ d_counts,
         int32_t * __restrict__ d_cursors,
+        int32_t * __restrict__ d_neg_count_out,
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const uint3 tile_width) {
     __shared__ int32_t s_cnt[MM_IDS_FAST_MAX_BUCKETS];
@@ -345,11 +339,10 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_prefix_tiles_kernel(
 
     for (int b = tid; b < n_buckets; b += 256) {
         s_cnt[b] = d_counts[b];
-        d_counts[b] = 0; // reset for next call without cudaMemsetAsync
     }
     __syncthreads();
 
-    // Exclusive prefix sum over <= 1024 buckets (fast 4-warp or serial in warp 0)
+    // Exclusive prefix sum over <= 1024 buckets on thread 0
     if (tid == 0) {
         int acc = 0;
         for (int b = 0; b < n_buckets; ++b) {
@@ -357,6 +350,9 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_prefix_tiles_kernel(
             acc += s_cnt[b];
         }
         d_cursors[n_buckets] = s_cnt[0]; // save neg_count for scatter kernel
+        if (d_neg_count_out != nullptr) {
+            *d_neg_count_out = s_cnt[0];
+        }
     }
     __syncthreads();
 
@@ -422,52 +418,85 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_scatter_kernel(
     }
 }
 
-static int32_t * mm_ids_fast_get_scratch(int device, cudaStream_t stream) {
-    static std::mutex mu;
-    static int32_t * bufs[GGML_CUDA_MAX_DEVICES] = { nullptr };
-    if (bufs[device] != nullptr) {
-        return bufs[device];
+static __global__ void __launch_bounds__(256) mm_ids_zero_skipped_kernel(
+        const int32_t * __restrict__ ids, const int32_t * __restrict__ d_neg_count,
+        float * __restrict__ dst, const int n_tokens, const int n_expert_used,
+        const int si1, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    if (d_neg_count != nullptr && *d_neg_count == 0) {
+        return;
     }
-    std::lock_guard<std::mutex> lk(mu);
-    if (bufs[device] == nullptr) {
-        int32_t * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, 2 * MM_IDS_FAST_MAX_BUCKETS * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(p, 0, 2 * MM_IDS_FAST_MAX_BUCKETS * sizeof(int32_t), stream));
-        bufs[device] = p;
+    const int tid = threadIdx.x;
+    for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
+        for (int iex = 0; iex < n_expert_used; ++iex) {
+            if (ids[it * si1 + iex] >= 0) {
+                continue;
+            }
+            float * dst_row = dst + it * stride_col_dst + iex * stride_channel_dst;
+            for (int i = tid; i < nrows; i += 256) {
+                dst_row[i] = 0.0f;
+            }
+        }
     }
-    return bufs[device];
 }
 #endif
+
+void ggml_cuda_mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, const int32_t * __restrict__ d_neg_count,
+        float * __restrict__ dst, const int n_tokens, const int n_expert_used,
+        const int si1, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    const int dev = ggml_cuda_get_device();
+    const int nsm = ggml_cuda_info().devices[dev].nsm;
+    const int nblocks = std::min(nsm * 2, std::max(1, n_tokens));
+    mm_ids_zero_skipped_kernel<<<nblocks, 256, 0, stream>>>(
+        ids, d_neg_count, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst);
+#else
+    GGML_UNUSED_VARS(ids, d_neg_count, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
+#endif
+}
+
+bool ggml_cuda_mm_ids_fast_eligible(int n_experts, int n_tokens) {
+#if defined(GGML_USE_HIP)
+    static const bool fast_ids = [] {
+        const char * v = std::getenv("MI50_FAST_MM_IDS");
+        return !v || v[0] != '0';
+    }();
+    return fast_ids && n_tokens >= 256 && n_experts > 0 && n_experts <= MM_IDS_FAST_MAX_BUCKETS - 2;
+#else
+    GGML_UNUSED_VARS(n_experts, n_tokens);
+    return false;
+#endif
+}
 
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
+        ggml_cuda_pool * pool, int32_t * d_neg_count_out) {
 #if defined(GGML_USE_HIP)
-    static const bool fast_ids = [] {
-        const char * v = std::getenv("MI50_FAST_MM_IDS");
-        return !v || v[0] != '0';
-    }();
-    if (fast_ids && n_tokens >= 256 && n_experts > 0 && n_experts <= MM_IDS_FAST_MAX_BUCKETS - 2) {
+    if (pool != nullptr && ggml_cuda_mm_ids_fast_eligible(n_experts, n_tokens)) {
         const int dev = ggml_cuda_get_device();
         const int nsm = ggml_cuda_info().devices[dev].nsm;
-        int32_t * scratch = mm_ids_fast_get_scratch(dev, stream);
-        int32_t * d_counts  = scratch;
-        int32_t * d_cursors = scratch + MM_IDS_FAST_MAX_BUCKETS;
         const int n_buckets = n_experts + 1;
+        ggml_cuda_pool_alloc<int32_t> scratch(*pool, 2 * MM_IDS_FAST_MAX_BUCKETS);
+        int32_t * d_counts  = scratch.get();
+        int32_t * d_cursors = scratch.get() + MM_IDS_FAST_MAX_BUCKETS;
+        CUDA_CHECK(cudaMemsetAsync(d_counts, 0, (size_t) n_buckets * sizeof(int32_t), stream));
         const int nblocks = std::min(nsm * 2, (n_tokens * n_expert_used + 255) / 256);
         const uint3 tile_width_fd = init_fastdiv_values(tile_width);
         mm_ids_fast_count_kernel<<<nblocks, 256, n_buckets * sizeof(int32_t), stream>>>(
             ids, d_counts, n_tokens, n_expert_used, si1, n_buckets);
         mm_ids_fast_prefix_tiles_kernel<<<1, 256, 0, stream>>>(
-            d_counts, d_cursors, tile_spec, n_experts, n_tokens, n_expert_used, tile_width_fd);
+            d_counts, d_cursors, d_neg_count_out, tile_spec, n_experts, n_tokens, n_expert_used, tile_width_fd);
         mm_ids_fast_scatter_kernel<<<nblocks, 256, 0, stream>>>(
             ids, d_cursors, ids_src1, ids_dst, n_experts, n_tokens, n_expert_used, nchannels_y,
             si1, sis1, write_inverse, dst, nrows, stride_channel_dst, stride_col_dst);
         return;
     }
+#else
+    GGML_UNUSED_VARS(pool, d_neg_count_out);
 #endif
     switch (n_expert_used) {
         case  2:
