@@ -1149,23 +1149,25 @@ struct llama_moe_cache::impl {
     struct dev_mapped_mem {
         qwen4_moe_dev_shared *  host          = nullptr;
         qwen4_moe_dev_shared *  dev           = nullptr;
-        uint32_t *              d_seqs        = nullptr;
+        uint64_t *              d_miss_seqs   = nullptr;
+        uint32_t *              d_route_seqs  = nullptr;
         uint32_t *              d_last_n_miss = nullptr;
         size_t                  host_bytes    = 0;
         size_t                  dev_bytes     = 0;
-        qwen4_moe_dev_free_v1_t free_fn       = nullptr;
+        qwen4_moe_dev_free_v2_t free_fn       = nullptr;
 
         dev_mapped_mem() = default;
         dev_mapped_mem(const dev_mapped_mem &) = delete;
         dev_mapped_mem & operator=(const dev_mapped_mem &) = delete;
 
         void reset() noexcept {
-            if (free_fn && (host || d_seqs || d_last_n_miss)) {
-                free_fn(host, d_seqs, d_last_n_miss);
+            if (free_fn && (host || d_miss_seqs || d_route_seqs || d_last_n_miss)) {
+                free_fn(host, d_miss_seqs, d_route_seqs, d_last_n_miss);
             }
             host          = nullptr;
             dev           = nullptr;
-            d_seqs        = nullptr;
+            d_miss_seqs   = nullptr;
+            d_route_seqs  = nullptr;
             d_last_n_miss = nullptr;
             host_bytes    = 0;
             dev_bytes     = 0;
@@ -1609,30 +1611,33 @@ struct llama_moe_cache::impl {
                 ggml_backend_t gpu_be = devices.front().backend;
                 ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu_be);
                 ggml_backend_reg_t gpu_reg = ggml_backend_dev_backend_reg(gpu_dev);
-                auto alloc_fn = reinterpret_cast<qwen4_moe_dev_alloc_v1_t>(
-                    ggml_backend_reg_get_proc_address(gpu_reg, "qwen4_moe_dev_alloc_v1"));
-                auto free_fn = reinterpret_cast<qwen4_moe_dev_free_v1_t>(
-                    ggml_backend_reg_get_proc_address(gpu_reg, "qwen4_moe_dev_free_v1"));
+                auto alloc_fn = reinterpret_cast<qwen4_moe_dev_alloc_v2_t>(
+                    ggml_backend_reg_get_proc_address(gpu_reg, "qwen4_moe_dev_alloc_v2"));
+                auto free_fn = reinterpret_cast<qwen4_moe_dev_free_v2_t>(
+                    ggml_backend_reg_get_proc_address(gpu_reg, "qwen4_moe_dev_free_v2"));
                 void * h_ptr = nullptr;
                 void * d_ptr = nullptr;
-                uint32_t * d_seqs = nullptr;
+                uint64_t * d_miss_seqs = nullptr;
+                uint32_t * d_route_seqs = nullptr;
                 uint32_t * d_last_n_miss = nullptr;
                 if (!alloc_fn || !free_fn ||
                         alloc_fn(0, sizeof(qwen4_moe_dev_shared), &h_ptr, &d_ptr,
-                                 (int) model.layers.size(), &d_seqs, &d_last_n_miss) != 0) {
+                                 (int) model.layers.size(), &d_miss_seqs, &d_route_seqs, &d_last_n_miss) != 0) {
                     LLAMA_LOG_WARN("qwen4 dev-route: HIP mapped allocation unavailable, falling back to stock MoE cache\n");
                     dev_route_enabled = false;
                 } else {
                     dev_mem.host          = static_cast<qwen4_moe_dev_shared *>(h_ptr);
                     dev_mem.dev           = static_cast<qwen4_moe_dev_shared *>(d_ptr);
-                    dev_mem.d_seqs        = d_seqs;
+                    dev_mem.d_miss_seqs   = d_miss_seqs;
+                    dev_mem.d_route_seqs  = d_route_seqs;
                     dev_mem.d_last_n_miss = d_last_n_miss;
                     dev_mem.host_bytes    = sizeof(qwen4_moe_dev_shared);
-                    dev_mem.dev_bytes     = model.layers.size() * 2 * sizeof(uint32_t);
+                    dev_mem.dev_bytes     = model.layers.size() * (sizeof(uint64_t) + 2 * sizeof(uint32_t));
                     dev_mem.free_fn       = free_fn;
                     if (!dev_cpu_pool.init(dev_mem.host, (int) model.layers.size())) {
                         LLAMA_LOG_WARN("qwen4 dev-route: CPU traits unavailable, disabling dev-route\n");
                         dev_route_enabled = false;
+                        dev_cpu_pool.shutdown();
                         dev_mem.reset();
                     } else {
                         dev_score.resize(model.layers.size());
@@ -1662,7 +1667,8 @@ struct llama_moe_cache::impl {
                                         l.experts[0]->ne[2] == g.lru.n_expert &&
                                         dev_cpu_pool.bind_layer(il, l.experts[0], l.experts[1], l.experts[2])) {
                                     l.dev_bound = true;
-                                    l.dev_desc.d_seq         = dev_mem.d_seqs + il;
+                                    l.dev_desc.d_miss_seq    = dev_mem.d_miss_seqs + il;
+                                    l.dev_desc.d_route_seq   = dev_mem.d_route_seqs + il;
                                     l.dev_desc.d_last_n_miss = dev_mem.d_last_n_miss + il;
                                     l.dev_desc.d_shared      = dev_mem.dev;
                                     l.dev_desc.layer_idx     = il;
@@ -1675,6 +1681,7 @@ struct llama_moe_cache::impl {
                         }
                         if (n_bound == 0) {
                             dev_route_enabled = false;
+                            dev_cpu_pool.shutdown();
                             dev_mem.reset();
                         } else {
                             dev_staged.reserve((size_t) n_bound);
@@ -2704,8 +2711,11 @@ struct llama_moe_cache::impl {
             if (!layers[il].dev_bound) {
                 continue;
             }
-            const uint32_t req = __atomic_load_n(&dev_mem.host->req_seqs[il], __ATOMIC_ACQUIRE);
+            const uint64_t req = __atomic_load_n(&dev_mem.host->req_seqs[il], __ATOMIC_ACQUIRE);
             while (__atomic_load_n(&dev_mem.host->layers[il].done_seq, __ATOMIC_ACQUIRE) != req) {
+                if (__atomic_load_n(&dev_mem.host->abort_flag, __ATOMIC_ACQUIRE) != 0u || !dev_cpu_pool.is_running()) {
+                    return;
+                }
                 qwen4_cpu_pause();
             }
         }
@@ -2713,9 +2723,14 @@ struct llama_moe_cache::impl {
 
     void dev_drain_gpu_and_cpu() {
         if (dev_step_pending) {
-            // Keep CPU miss workers active while synchronizing the GPU stream so any in-flight
-            // dev_merge kernel waiting on done_seq completes without deadlocking.
-            dev_cpu_pool.begin_step();
+            if (dev_cpu_pool.is_running()) {
+                // Keep CPU miss workers active while synchronizing the GPU stream so any in-flight
+                // dev_merge kernel waiting on done_seq completes without deadlocking.
+                dev_cpu_pool.begin_step();
+            } else if (dev_mem.host != nullptr) {
+                // Workers are stopped: signal abort_flag before GPU sync so any waiting dev_merge unblocks.
+                __atomic_store_n(&dev_mem.host->abort_flag, 1u, __ATOMIC_RELEASE);
+            }
         }
         if (!devices.empty()) {
             ggml_backend_synchronize(devices.front().backend);

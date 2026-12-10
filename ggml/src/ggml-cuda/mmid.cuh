@@ -23,5 +23,5 @@ void ggml_cuda_launch_mm_ids_helper(
 
 void ggml_cuda_mm_ids_zero_skipped(
         const int32_t * __restrict__ ids, const int32_t * __restrict__ d_neg_count,
-        float * __restrict__ dst, const int n_tokens, const int n_expert_used,
+        float * __restrict__ dst, const int n_experts, const int n_tokens, const int n_expert_used,
         const int si1, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream);

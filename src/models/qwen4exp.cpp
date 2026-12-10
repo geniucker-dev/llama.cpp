@@ -595,23 +595,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (model.output && model.output->buffer && !ggml_backend_buffer_is_host(model.output->buffer)) {
-        extern ggml_tensor * g_qwen4_target_output_weight;
-        g_qwen4_target_output_weight = model.output;
-    }
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
-}
-
-ggml_tensor * g_qwen4_target_output_weight = nullptr;
-
-static bool qwen4_mtp_share_head_enabled() {
-    static const bool enabled = [] {
-        const char * value = std::getenv("MI50_QWEN4_MTP_SHARE_HEAD");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
 }
 
 static bool qwen4_mtp_state_only(const llm_graph_context & g, int il) {
@@ -741,18 +727,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     ggml_tensor * w_out = model.output;
-    if (qwen4_mtp_share_head_enabled() && g_qwen4_target_output_weight &&
-            g_qwen4_target_output_weight->buffer &&
-            !ggml_backend_buffer_is_host(g_qwen4_target_output_weight->buffer) &&
-            g_qwen4_target_output_weight->type == model.output->type &&
-            g_qwen4_target_output_weight->ne[0] == model.output->ne[0] &&
-            g_qwen4_target_output_weight->ne[1] == model.output->ne[1]) {
-        w_out = g_qwen4_target_output_weight;
-        static const bool logged_share = [] {
-            LLAMA_LOG_INFO("qwen4 slim-mtp: sharing target GPU output.weight (saved 397.85 MiB VRAM)\n");
-            return true;
-        }();
-        GGML_UNUSED(logged_share);
+    if (cparams.mtp_head_weight != nullptr && (!loras || loras->empty())) {
+        w_out = cparams.mtp_head_weight;
     }
     cur = build_lora_mm(w_out, cur);
     cb(cur, "result_output", -1);
@@ -1585,8 +1561,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
     const int64_t gdn_n_hist = cparams.rs_replay ? (3 + (int64_t) cparams.n_rs_seq + 1) : 3;
+    // Direct conv only stores the 3-column committed tail, so disable it whenever rs_replay keeps
+    // this ubatch pending (2 <= n_seq_tokens <= n_rs_seq + 1) to match delta-net-base::rs_replay_keep.
+    const bool gdn_replay_keep = cparams.rs_replay && n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
     const bool gdn_replay_ok = !cparams.rs_replay ? (cparams.n_rs_seq == 0) :
-            (inp->rep_cols_r != nullptr && inp->rep_cols_r->ne[0] == 3);
+            (!gdn_replay_keep && inp->rep_cols_r != nullptr && inp->rep_cols_r->ne[0] == 3);
     ggml_backend_t conv_backend = nullptr;
     if (qwen4_gdn_direct_available() && model.n_devices() == 1 && gdn_replay_ok &&
             !mctx_cur->get_rs_snapshots() &&

@@ -1250,21 +1250,25 @@ public:
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
-                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
-                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                    if (p_last >= 0 && p_first != p_last + 1) {
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                    }
-                }
             }
-            if (n_rows - start_offset > 256) {
+            const int32_t swa_start = start_offset;
+            if ((type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) &&
+                    n_rows - start_offset > 256) {
                 static const int32_t df_tail = [] {
                     const char * env = std::getenv("MI50_QWEN4_DFLASH_TAIL_MAX");
                     return env ? std::atoi(env) : 0;
                 }();
                 if (df_tail >= 256 && n_rows - start_offset > df_tail) {
                     start_offset = n_rows - df_tail;
+                }
+            }
+            if (start_offset > 0 && start_offset < n_rows) {
+                const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p_last >= 0 && p_first != p_last + 1) {
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1)) {
+                        start_offset = swa_start;
+                    }
                 }
             }
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
@@ -1981,77 +1985,6 @@ static int32_t qwen4_mtp_tail_max() {
     return val;
 }
 
-static void qwen4_mtp_trim_all(llama_context * ctx_dft, int64_t target_keep) {
-    auto * mem = llama_get_memory(ctx_dft);
-    if (!mem) {
-        return;
-    }
-    const int64_t n_seq_max = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_dft));
-    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max; ++s) {
-        // NOTE: llama_memory_hybrid::seq_pos_min() returns max(mem_attn.pos_min, mem_recr.pos_min) == pmax,
-        // so NEVER rely on (smax - smin) on hybrid memory! Trim directly by absolute position (smax - target_keep).
-        const llama_pos smax = llama_memory_seq_pos_max(mem, s);
-        if (smax > target_keep) {
-            const llama_pos cut = (llama_pos) (smax - target_keep);
-            llama_memory_seq_rm(mem, s, -1, cut);
-        }
-    }
-}
-
-static void qwen4_mtp_ensure_kv_room(llama_context * ctx_dft, llama_seq_id seq_id, int32_t add_tokens) {
-    auto * mem = llama_get_memory(ctx_dft);
-    if (!mem) {
-        return;
-    }
-    const int64_t n_ctx_d     = (int64_t) llama_n_ctx(ctx_dft);
-    const int64_t n_seq_max   = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_dft));
-    const int64_t per_seq     = std::max<int64_t>(1, n_ctx_d / n_seq_max);
-    const int64_t margin      = std::min<int64_t>(512, per_seq / 4);
-    const int64_t keep_prefix = std::max<int64_t>(0, per_seq - margin - add_tokens);
-
-    // Track last_cut per (ctx_dft, seq_id) so seq_rm only runs when cut advances by `step` or for large inserts (add_tokens >= step)
-    static llama_context * last_ctx = nullptr;
-    static std::vector<llama_pos> last_cut;
-    if (last_ctx != ctx_dft || (size_t) n_seq_max != last_cut.size()) {
-        last_ctx = ctx_dft;
-        last_cut.assign((size_t) n_seq_max, 0);
-    }
-
-    const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
-    if (pmax < 0) {
-        last_cut[seq_id] = 0;
-        return;
-    }
-    if (pmax < last_cut[seq_id]) {
-        // Sequence was reset/rewound for a new prompt
-        last_cut[seq_id] = 0;
-    }
-    // Retain at most keep_prefix existing positions ending at pmax so keep_prefix + add_tokens <= per_seq - margin.
-    const llama_pos target_cut = (llama_pos) std::max<int64_t>(0, (int64_t) pmax + 1 - keep_prefix);
-    const int64_t step = std::min<int64_t>(256, std::max<int64_t>(1, per_seq / 4));
-    if (target_cut > 0 && (target_cut >= last_cut[seq_id] + step || add_tokens >= step)) {
-        llama_memory_seq_rm(mem, seq_id, -1, target_cut);
-        last_cut[seq_id] = target_cut;
-    }
-}
-
-static int32_t qwen4_mtp_decode_with_retry(llama_context * ctx_dft, struct llama_batch_ext * batch_raw) {
-    int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_raw);
-    if (rc == 1) {
-        // Recover from unified draft KV fragmentation/pressure without failing the user request
-        qwen4_mtp_trim_all(ctx_dft, 1024);
-        rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_raw);
-    }
-    if (rc == 1) {
-        auto * mem = llama_get_memory(ctx_dft);
-        if (mem) {
-            llama_memory_clear(mem, false);
-        }
-        rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_raw);
-    }
-    return rc;
-}
-
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2105,6 +2038,147 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<deferred_row>> deferred_rows;  // [n_seq]
     std::vector<llama_token>               last_draft_tok; // [n_seq] step-0 token evaluated by draft()
     std::vector<llama_pos>                 last_draft_pos; // [n_seq] step-0 pos evaluated by draft() (-1 if none)
+    std::vector<llama_pos>                 last_cut;       // [n_seq_dft] per-instance rolling trim watermark
+
+    void trim_seq_prefix(llama_seq_id seq_id, int64_t target_keep) {
+        auto * ctx_dft = this->params.ctx_dft;
+        auto * mem = llama_get_memory(ctx_dft);
+        if (!mem || seq_id < 0 || (size_t) seq_id >= last_cut.size()) {
+            return;
+        }
+        // NOTE: llama_memory_hybrid::seq_pos_min() returns max(mem_attn.pos_min, mem_recr.pos_min) == pmax,
+        // so NEVER rely on (smax - smin) on hybrid memory! Trim directly by absolute position (smax - target_keep).
+        const llama_pos smax = llama_memory_seq_pos_max(mem, seq_id);
+        if (smax < 0) {
+            last_cut[seq_id] = 0;
+            return;
+        }
+        if (smax < last_cut[seq_id]) {
+            last_cut[seq_id] = 0;
+        }
+        if (smax >= target_keep) {
+            // llama_memory_seq_rm removes [-1, cut), leaving [cut, smax] = (smax - cut + 1) = target_keep positions.
+            const llama_pos cut = (llama_pos) (smax + 1 - target_keep);
+            if (llama_memory_seq_rm(mem, seq_id, -1, cut)) {
+                last_cut[seq_id] = std::max(last_cut[seq_id], cut);
+                if ((size_t) seq_id < last_draft_pos.size() && last_draft_pos[seq_id] >= 0 && last_draft_pos[seq_id] < cut) {
+                    last_draft_pos[seq_id] = -1;
+                    last_draft_tok[seq_id] = LLAMA_TOKEN_NULL;
+                }
+            }
+        }
+    }
+
+    void ensure_kv_room(llama_seq_id seq_id, int32_t add_tokens) {
+        auto * ctx_dft = this->params.ctx_dft;
+        auto * mem = llama_get_memory(ctx_dft);
+        if (!mem || seq_id < 0 || (size_t) seq_id >= last_cut.size()) {
+            return;
+        }
+        const int64_t n_ctx_d     = (int64_t) llama_n_ctx(ctx_dft);
+        const int64_t n_seq_max   = std::max<int64_t>(1, (int64_t) llama_n_seq_max(ctx_dft));
+        const int64_t per_seq     = std::max<int64_t>(1, n_ctx_d / n_seq_max);
+        const int64_t margin      = std::min<int64_t>(512, per_seq / 4);
+        const int64_t keep_prefix = std::max<int64_t>(0, per_seq - margin - add_tokens);
+
+        const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
+        if (pmax < 0) {
+            last_cut[seq_id] = 0;
+            return;
+        }
+        if (pmax < last_cut[seq_id]) {
+            // Sequence was reset/rewound for a new prompt
+            last_cut[seq_id] = 0;
+        }
+        // Retain at most keep_prefix existing positions ending at pmax so keep_prefix + add_tokens <= per_seq - margin.
+        const llama_pos target_cut = (llama_pos) std::max<int64_t>(0, (int64_t) pmax + 1 - keep_prefix);
+        const int64_t step = std::min<int64_t>(256, std::max<int64_t>(1, per_seq / 4));
+        if (target_cut > 0 && (target_cut >= last_cut[seq_id] + step || add_tokens >= step)) {
+            if (llama_memory_seq_rm(mem, seq_id, -1, target_cut)) {
+                last_cut[seq_id] = target_cut;
+                if ((size_t) seq_id < last_draft_pos.size() && last_draft_pos[seq_id] >= 0 && last_draft_pos[seq_id] < target_cut) {
+                    last_draft_pos[seq_id] = -1;
+                    last_draft_tok[seq_id] = LLAMA_TOKEN_NULL;
+                }
+            }
+        }
+    }
+
+    int32_t decode_with_retry() {
+        auto * ctx_dft = this->params.ctx_dft;
+        int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (rc != 1) {
+            return rc;
+        }
+
+        // Collect only the sequences present in this batch so recovery never destroys other slots' KV history.
+        const size_t n_slots = last_cut.size();
+        std::vector<bool> in_batch(n_slots, false);
+        for (const auto & t : batch.tokens) {
+            if (t.seq_id >= 0 && (size_t) t.seq_id < n_slots) {
+                in_batch[t.seq_id] = true;
+            }
+        }
+
+        // Retry 1a: rolling-trim only the sequences in this batch to 1024 tokens
+        for (size_t s = 0; s < n_slots; ++s) {
+            if (in_batch[s]) {
+                trim_seq_prefix((llama_seq_id) s, 1024);
+            }
+        }
+        rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (rc != 1) {
+            return rc;
+        }
+
+        // Retry 1b: ONLY for unified KV caches, if pressure is due to idle prefix on other slots,
+        // rolling-trim their oldest prefix (preserving their recent 1024-token window, never clearing them).
+        const bool is_kv_unified = llama_n_seq_max(ctx_dft) > 1 && llama_n_ctx_seq(ctx_dft) == llama_n_ctx(ctx_dft);
+        if (is_kv_unified) {
+            for (size_t s = 0; s < n_slots; ++s) {
+                if (!in_batch[s]) {
+                    trim_seq_prefix((llama_seq_id) s, 1024);
+                }
+            }
+            rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 1) {
+                return rc;
+            }
+        }
+
+        // Retry 2: clear ONLY the sequences present in this batch (never clear the whole memory;
+        // skip for chain_heads where clearing all layers mid-head would desync already-evaluated heads)
+        if (!chain_heads) {
+            if (auto * mem = llama_get_memory(ctx_dft)) {
+                std::vector<bool> cleared(n_slots, false);
+                bool any_cleared = false;
+                for (size_t s = 0; s < n_slots; ++s) {
+                    if (in_batch[s] && llama_memory_seq_rm(mem, (llama_seq_id) s, -1, -1)) {
+                        any_cleared = true;
+                        cleared[s] = true;
+                        last_cut[s] = 0;
+                        if (s < last_draft_pos.size()) {
+                            last_draft_pos[s] = -1;
+                            last_draft_tok[s] = LLAMA_TOKEN_NULL;
+                        }
+                    }
+                }
+                if (any_cleared) {
+                    // Keep deferred_rows[s] alive while batch.get() reads its non-owning hidden-state views,
+                    // and only clear them if the retry actually succeeded in committing the batch.
+                    rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc == 0) {
+                        for (size_t s = 0; s < n_slots; ++s) {
+                            if (cleared[s] && s < deferred_rows.size()) {
+                                deferred_rows[s].clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return rc;
+    }
 
     static constexpr uint32_t DEFERRED_STATE_MAGIC = 0x51344446u; // "Q4DF"
 
@@ -2196,6 +2270,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         deferred_rows.assign(n_seq, {});
         last_draft_tok.assign(n_seq, LLAMA_TOKEN_NULL);
         last_draft_pos.assign(n_seq, -1);
+        last_cut.assign(std::max<size_t>(n_seq, (size_t) std::max<uint32_t>(1, llama_n_seq_max(ctx_dft))), 0);
 
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
@@ -2205,11 +2280,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_embeddings_nextn_dev(ctx_tgt, false);
             }
         }
+        // Enable target tail-only hint only after all throwing member allocations succeed.
+        llama_set_embeddings_nextn_tail_only(ctx_tgt, qwen4_mtp_tail_only_enabled() && !is_mem_shared);
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (this->params.ctx_tgt) {
+            llama_set_embeddings_nextn_tail_only(this->params.ctx_tgt, false);
+        }
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
@@ -2241,7 +2321,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         if (add_n > 0) {
-            qwen4_mtp_ensure_kv_room(ctx_dft, seq_id, add_n);
+            ensure_kv_room(seq_id, add_n);
             const llama_pos pos_max_after = llama_memory_seq_pos_max(mem_dft, seq_id);
             for (const auto & dr : deferred_rows[seq_id]) {
                 if (dr.pos > pos_max_after && (pos_limit < 0 || dr.pos < pos_limit)) {
@@ -2250,7 +2330,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
             if (batch.size() > 0) {
-                const int32_t rc = qwen4_mtp_decode_with_retry(ctx_dft, batch.get());
+                const int32_t rc = decode_with_retry();
                 if (rc != 0) {
                     SPC_WRN("flush_deferred_seq(seq=%d) failed rc=%d\n", (int) seq_id, (int) rc);
                     return false;
@@ -2266,7 +2346,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
         const int32_t N = (int32_t) prompt.size();
         if (seq_id >= 0 && (size_t) seq_id < deferred_rows.size()) {
-            flush_deferred_seq(seq_id, N > 0 ? (llama_pos) N : -1);
+            if (!flush_deferred_seq(seq_id, N > 0 ? (llama_pos) N : -1)) {
+                SPC_WRN("begin(seq=%d): failed to flush deferred MTP rows; draft KV may lag\n", (int) seq_id);
+            }
             last_draft_pos[seq_id] = -1;
             last_draft_tok[seq_id] = LLAMA_TOKEN_NULL;
         }
@@ -2545,7 +2627,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         if (chunk_count[seq_id] > 0) {
-                            qwen4_mtp_ensure_kv_room(ctx_dft, seq_id, chunk_count[seq_id]);
+                            ensure_kv_room(seq_id, chunk_count[seq_id]);
                         }
                     }
                     const llama_pos chunk_pos0 = batch.tokens[0].pos[0];
@@ -2561,7 +2643,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             llama_set_nextn_layer_offset(ctx_dft, head);
                         }
 
-                        const int32_t rc = qwen4_mtp_decode_with_retry(ctx_dft, batch.get());
+                        const int32_t rc = decode_with_retry();
                         if (rc != 0) {
                             SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                                     head, (int) rc, (int) chunk_pos0);
@@ -2756,7 +2838,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (!is_mem_shared) {
                 const int32_t n_def = (int32_t) deferred_rows[seq_id].size();
-                qwen4_mtp_ensure_kv_room(ctx_dft, seq_id, n_def + params.n_max + 2);
+                ensure_kv_room(seq_id, n_def + params.n_max + 2);
                 if (n_def > 0) {
                     const llama_pos pos_max_d = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     for (const auto & dr : deferred_rows[seq_id]) {
@@ -2804,7 +2886,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
             }
-            int ret = qwen4_mtp_decode_with_retry(ctx_dft, batch.get());
+            int ret = decode_with_retry();
             if (i == 0 && ret == 0) {
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (drafting[seq_id]) {
@@ -2983,6 +3065,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         deferred_rows[seq_id].clear();
         last_draft_pos[seq_id] = -1;
         last_draft_tok[seq_id] = LLAMA_TOKEN_NULL;
+        if ((size_t) seq_id < last_cut.size()) {
+            last_cut[seq_id] = 0;
+        }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         if (data.size() < row_bytes) {
@@ -3733,12 +3818,17 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
-        if (const char * sh = std::getenv("MI50_QWEN4_MTP_SHARE_HEAD"); sh && std::strcmp(sh, "1") == 0) {
-            if (!result.tensor_buft_overrides.empty() && result.tensor_buft_overrides.back().pattern == nullptr) {
-                result.tensor_buft_overrides.pop_back();
+        const bool spec_mtp = std::find(params.speculative.types.begin(),
+                                        params.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (spec_mtp) {
+            if (const char * sh = std::getenv("MI50_QWEN4_MTP_SHARE_HEAD"); sh && std::strcmp(sh, "1") == 0) {
+                if (!result.tensor_buft_overrides.empty() && result.tensor_buft_overrides.back().pattern == nullptr) {
+                    result.tensor_buft_overrides.pop_back();
+                }
+                result.tensor_buft_overrides.push_back({ "^output\\.weight$", ggml_backend_cpu_buffer_type() });
+                result.tensor_buft_overrides.push_back({ nullptr, nullptr });
             }
-            result.tensor_buft_overrides.push_back({ "^output\\.weight$", ggml_backend_cpu_buffer_type() });
-            result.tensor_buft_overrides.push_back({ nullptr, nullptr });
         }
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it

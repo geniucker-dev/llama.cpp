@@ -75,6 +75,10 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 // The first (n_tokens*n_expert_used + J - 1) / tile_width elements of tile_spec contain the specication for
 //   matrix multiplication tiles at token positions which are exactly divided by tile_width.
 // Additionally the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
+static __device__ __forceinline__ int mm_ids_sanitize(const int id, const int n_experts) {
+    return ((uint32_t) id < (uint32_t) n_experts) ? id : -1;
+}
+
 template <int n_expert_used_template>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
@@ -86,12 +90,12 @@ static __global__ void mm_ids_helper(
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
-    // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to them in turn.
+    // The blocks after the expert blocks zero the dst rows of the skipped/out-of-range slots, the tokens are dealt out to them in turn.
     if (int(blockIdx.x) > n_experts) {
         const int nblocks = gridDim.x - n_experts - 1;
         for (int it = blockIdx.x - n_experts - 1; it < n_tokens; it += nblocks) {
             for (int iex = 0; iex < n_expert_used; ++iex) {
-                if (ids[it*si1 + iex] >= 0) {
+                if ((uint32_t) ids[it*si1 + iex] < (uint32_t) n_experts) {
                     continue;
                 }
                 float * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
@@ -124,7 +128,7 @@ static __global__ void mm_ids_helper(
         for (; it < n_tokens && it_compact + max(warp_size, n_expert_used) <= ne_store; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = iex < n_expert_used ? mm_ids_sanitize(ids[it*si1 + iex], n_experts) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
@@ -136,7 +140,7 @@ static __global__ void mm_ids_helper(
         for (; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = iex < n_expert_used ? mm_ids_sanitize(ids[it*si1 + iex], n_experts) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
@@ -153,7 +157,7 @@ static __global__ void mm_ids_helper(
         for (int it = it_dumped; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = iex < n_expert_used ? mm_ids_sanitize(ids[it*si1 + iex], n_experts) : INT_MAX;
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
@@ -183,7 +187,7 @@ static __global__ void mm_ids_helper(
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                    mm_ids_sanitize(ids[it*si1 + iex], n_experts) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
@@ -197,7 +201,7 @@ static __global__ void mm_ids_helper(
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                    mm_ids_sanitize(ids[it*si1 + iex], n_experts) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
@@ -216,7 +220,7 @@ static __global__ void mm_ids_helper(
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                    mm_ids_sanitize(ids[it*si1 + iex], n_experts) : INT_MAX;
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
@@ -308,12 +312,13 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_count_kernel(
     __syncthreads();
 
     const int total = n_tokens * n_expert_used;
+    const int n_experts = n_buckets - 1;
     const int stride = gridDim.x * 256;
     for (int idx = blockIdx.x * 256 + tid; idx < total; idx += stride) {
         const int it  = idx / n_expert_used;
         const int iex = idx - it * n_expert_used;
         const int id  = ids[it * si1 + iex];
-        const int b   = id < 0 ? 0 : (id + 1);
+        const int b   = ((uint32_t) id < (uint32_t) n_experts) ? (id + 1) : 0;
         atomicAdd(&s_cnt[b], 1);
     }
     __syncthreads();
@@ -393,7 +398,7 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_scatter_kernel(
         const int it  = idx / n_expert_used;
         const int iex = idx - it * n_expert_used;
         const int id  = ids[it * si1 + iex];
-        const int b   = id < 0 ? 0 : (id + 1);
+        const int b   = ((uint32_t) id < (uint32_t) n_experts) ? (id + 1) : 0;
         const int pos = atomicAdd(&d_cursors[b], 1);
         ids_dst[pos] = idx;
         if (write_inverse) {
@@ -406,7 +411,7 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_scatter_kernel(
     if (d_cursors[n_experts + 1] > 0) {
         for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
             for (int iex = 0; iex < n_expert_used; ++iex) {
-                if (ids[it * si1 + iex] >= 0) {
+                if ((uint32_t) ids[it * si1 + iex] < (uint32_t) n_experts) {
                     continue;
                 }
                 float * dst_row = dst + it * stride_col_dst + iex * stride_channel_dst;
@@ -420,7 +425,7 @@ static __global__ void __launch_bounds__(256) mm_ids_fast_scatter_kernel(
 
 static __global__ void __launch_bounds__(256) mm_ids_zero_skipped_kernel(
         const int32_t * __restrict__ ids, const int32_t * __restrict__ d_neg_count,
-        float * __restrict__ dst, const int n_tokens, const int n_expert_used,
+        float * __restrict__ dst, const int n_experts, const int n_tokens, const int n_expert_used,
         const int si1, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
     if (d_neg_count != nullptr && *d_neg_count == 0) {
         return;
@@ -428,7 +433,7 @@ static __global__ void __launch_bounds__(256) mm_ids_zero_skipped_kernel(
     const int tid = threadIdx.x;
     for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
         for (int iex = 0; iex < n_expert_used; ++iex) {
-            if (ids[it * si1 + iex] >= 0) {
+            if ((uint32_t) ids[it * si1 + iex] < (uint32_t) n_experts) {
                 continue;
             }
             float * dst_row = dst + it * stride_col_dst + iex * stride_channel_dst;
@@ -442,16 +447,16 @@ static __global__ void __launch_bounds__(256) mm_ids_zero_skipped_kernel(
 
 void ggml_cuda_mm_ids_zero_skipped(
         const int32_t * __restrict__ ids, const int32_t * __restrict__ d_neg_count,
-        float * __restrict__ dst, const int n_tokens, const int n_expert_used,
+        float * __restrict__ dst, const int n_experts, const int n_tokens, const int n_expert_used,
         const int si1, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
 #if defined(GGML_USE_HIP)
     const int dev = ggml_cuda_get_device();
     const int nsm = ggml_cuda_info().devices[dev].nsm;
     const int nblocks = std::min(nsm * 2, std::max(1, n_tokens));
     mm_ids_zero_skipped_kernel<<<nblocks, 256, 0, stream>>>(
-        ids, d_neg_count, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst);
+        ids, d_neg_count, dst, n_experts, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst);
 #else
-    GGML_UNUSED_VARS(ids, d_neg_count, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
+    GGML_UNUSED_VARS(ids, d_neg_count, dst, n_experts, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
 #endif
 }
 

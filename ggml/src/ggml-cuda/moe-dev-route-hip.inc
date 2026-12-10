@@ -4,15 +4,16 @@
 
 #ifdef GGML_USE_HIP
 
-static int qwen4_moe_dev_alloc_v1(int device, size_t shared_bytes, void ** host_ptr, void ** dev_ptr,
-        int n_layers, uint32_t ** d_seqs_out, uint32_t ** d_last_n_miss_out) {
-    if (!host_ptr || !dev_ptr || !d_seqs_out || !d_last_n_miss_out ||
+static int qwen4_moe_dev_alloc_v2(int device, size_t shared_bytes, void ** host_ptr, void ** dev_ptr,
+        int n_layers, uint64_t ** d_miss_seqs_out, uint32_t ** d_route_seqs_out, uint32_t ** d_last_n_miss_out) {
+    if (!host_ptr || !dev_ptr || !d_miss_seqs_out || !d_route_seqs_out || !d_last_n_miss_out ||
             shared_bytes < sizeof(qwen4_moe_dev_shared) || n_layers <= 0 || n_layers > QWEN4_MOE_DEV_MAX_LAYERS) {
         return 1;
     }
     *host_ptr = nullptr;
     *dev_ptr = nullptr;
-    *d_seqs_out = nullptr;
+    *d_miss_seqs_out = nullptr;
+    *d_route_seqs_out = nullptr;
     *d_last_n_miss_out = nullptr;
     if (hipSetDevice(device) != hipSuccess) {
         return 2;
@@ -28,37 +29,52 @@ static int qwen4_moe_dev_alloc_v1(int device, size_t shared_bytes, void ** host_
     }
     memset(h, 0, shared_bytes);
 
-    uint32_t * d_seqs = nullptr;
+    uint64_t * d_miss_seqs = nullptr;
+    uint32_t * d_route_seqs = nullptr;
     uint32_t * d_nmiss = nullptr;
-    const size_t arr_bytes = (size_t) n_layers * sizeof(uint32_t);
-    if (hipMalloc(&d_seqs, arr_bytes) != hipSuccess) {
+    const size_t miss_bytes  = (size_t) n_layers * sizeof(uint64_t);
+    const size_t arr32_bytes = (size_t) n_layers * sizeof(uint32_t);
+    if (hipMalloc(&d_miss_seqs, miss_bytes) != hipSuccess) {
         (void) hipHostFree(h);
         return 5;
     }
-    if (hipMalloc(&d_nmiss, arr_bytes) != hipSuccess) {
-        (void) hipFree(d_seqs);
+    if (hipMalloc(&d_route_seqs, arr32_bytes) != hipSuccess) {
+        (void) hipFree(d_miss_seqs);
         (void) hipHostFree(h);
         return 6;
     }
-    if (hipMemset(d_seqs, 0, arr_bytes) != hipSuccess || hipMemset(d_nmiss, 0, arr_bytes) != hipSuccess) {
-        (void) hipFree(d_nmiss);
-        (void) hipFree(d_seqs);
+    if (hipMalloc(&d_nmiss, arr32_bytes) != hipSuccess) {
+        (void) hipFree(d_route_seqs);
+        (void) hipFree(d_miss_seqs);
         (void) hipHostFree(h);
         return 7;
     }
+    if (hipMemset(d_miss_seqs, 0, miss_bytes) != hipSuccess ||
+            hipMemset(d_route_seqs, 0, arr32_bytes) != hipSuccess ||
+            hipMemset(d_nmiss, 0, arr32_bytes) != hipSuccess) {
+        (void) hipFree(d_nmiss);
+        (void) hipFree(d_route_seqs);
+        (void) hipFree(d_miss_seqs);
+        (void) hipHostFree(h);
+        return 8;
+    }
     *host_ptr = h;
     *dev_ptr = d;
-    *d_seqs_out = d_seqs;
+    *d_miss_seqs_out = d_miss_seqs;
+    *d_route_seqs_out = d_route_seqs;
     *d_last_n_miss_out = d_nmiss;
     return 0;
 }
 
-static void qwen4_moe_dev_free_v1(void * host_ptr, uint32_t * d_seqs, uint32_t * d_last_n_miss) {
+static void qwen4_moe_dev_free_v2(void * host_ptr, uint64_t * d_miss_seqs, uint32_t * d_route_seqs, uint32_t * d_last_n_miss) {
     if (d_last_n_miss) {
         (void) hipFree(d_last_n_miss);
     }
-    if (d_seqs) {
-        (void) hipFree(d_seqs);
+    if (d_route_seqs) {
+        (void) hipFree(d_route_seqs);
+    }
+    if (d_miss_seqs) {
+        (void) hipFree(d_miss_seqs);
     }
     if (host_ptr) {
         (void) hipHostFree(host_ptr);
@@ -70,7 +86,8 @@ __global__ void qwen4_moe_dev_route_kernel(
         const int32_t * __restrict__ d_ids,
         const float   * __restrict__ d_cur,
         int32_t       * __restrict__ d_out_slots,
-        uint32_t      * __restrict__ d_seq,
+        uint64_t      * __restrict__ d_miss_seq,
+        uint32_t      * __restrict__ d_route_seq,
         uint32_t      * __restrict__ d_last_n_miss,
         qwen4_moe_dev_shared *       d_shared,
         int32_t layer_idx,
@@ -84,7 +101,7 @@ __global__ void qwen4_moe_dev_route_kernel(
     __shared__ uint64_t s_miss_mask;
     __shared__ uint32_t s_miss_lo;
     __shared__ uint32_t s_miss_hi;
-    __shared__ uint32_t s_seq;
+    __shared__ uint64_t s_miss_seq;
     __shared__ uint32_t s_n_unique;
     __shared__ int32_t  s_ids[QWEN4_MOE_DEV_MAX_SLOTS];
     __shared__ int32_t  s_slot_to_out[QWEN4_MOE_DEV_MAX_SLOTS];
@@ -102,9 +119,11 @@ __global__ void qwen4_moe_dev_route_kernel(
             if (s >= 0 && s < n_slots) {
                 d_out_slots[tid] = s;
             } else {
-                // Skip missed expert on GPU (id = -1 per upstream #33618: zero HBM reads; CPU merge fills result).
+                // Skip missed/invalid expert on GPU (id = -1 per upstream #33618: zero HBM reads; CPU merge fills valid misses).
                 d_out_slots[tid] = -1;
-                is_miss = true;
+                if (e >= 0 && e < n_expert) {
+                    is_miss = true;
+                }
             }
             // Coalesced parallel PCIe write of route_ids (1 transaction instead of 16 serial)
             slot->route_ids[tid] = e;
@@ -112,13 +131,14 @@ __global__ void qwen4_moe_dev_route_kernel(
         if constexpr (ggml_cuda_get_physical_warp_size() == 64) {
             const uint64_t miss_mask = __ballot(is_miss);
             if (tid == 0) {
-                const uint32_t seq = ++(*d_seq);
-                s_seq = seq;
+                const uint32_t rseq = ++(*d_route_seq);
                 s_miss_mask = miss_mask;
                 d_shared->route_nrows[layer_idx] = (uint32_t) n_rows;
-                d_shared->route_seqs[layer_idx]  = seq;
+                d_shared->route_seqs[layer_idx]  = rseq;
                 if (miss_mask == 0ull) {
                     *d_last_n_miss = 0u;
+                } else {
+                    s_miss_seq = ++(*d_miss_seq);
                 }
             }
         } else {
@@ -131,13 +151,14 @@ __global__ void qwen4_moe_dev_route_kernel(
     if constexpr (ggml_cuda_get_physical_warp_size() != 64) {
         if (tid == 0) {
             const uint64_t miss_mask = (uint64_t) s_miss_lo | ((uint64_t) s_miss_hi << 32);
-            const uint32_t seq = ++(*d_seq);
-            s_seq = seq;
+            const uint32_t rseq = ++(*d_route_seq);
             s_miss_mask = miss_mask;
             d_shared->route_nrows[layer_idx] = (uint32_t) n_rows;
-            d_shared->route_seqs[layer_idx]  = seq;
+            d_shared->route_seqs[layer_idx]  = rseq;
             if (miss_mask == 0ull) {
                 *d_last_n_miss = 0u;
+            } else {
+                s_miss_seq = ++(*d_miss_seq);
             }
         }
         __syncthreads();
@@ -219,14 +240,14 @@ __global__ void qwen4_moe_dev_route_kernel(
 
     if (tid == 0) {
         __threadfence_system();
-        __hip_atomic_store((uint32_t *) &slot->req_seq, s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store((uint32_t *) &d_shared->req_seqs[layer_idx], s_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store((uint64_t *) &slot->req_seq, s_miss_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store((uint64_t *) &d_shared->req_seqs[layer_idx], s_miss_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
 __global__ void qwen4_moe_dev_merge_kernel(
         float * __restrict__               d_experts,
-        const uint32_t * __restrict__      d_seq,
+        const uint64_t * __restrict__      d_miss_seq,
         const uint32_t * __restrict__      d_last_n_miss,
         qwen4_moe_dev_shared *             d_shared,
         int32_t layer_idx,
@@ -241,14 +262,23 @@ __global__ void qwen4_moe_dev_merge_kernel(
     if (out_i < 0) {
         return;
     }
+    __shared__ uint32_t s_aborted;
     const int tid = threadIdx.x;
     if (tid == 0) {
-        const uint32_t target = *d_seq;
-        while (__hip_atomic_load((uint32_t *) &slot->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != target) {
+        s_aborted = 0u;
+        const uint64_t target = *d_miss_seq;
+        while (__hip_atomic_load((uint64_t *) &slot->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != target) {
+            if (__hip_atomic_load((uint32_t *) &d_shared->abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                s_aborted = 1u;
+                break;
+            }
         }
         __threadfence_system();
     }
     __syncthreads();
+    if (s_aborted != 0u) {
+        return;
+    }
 
     const float * __restrict__ src = &slot->cpu_out[out_i * n_embd];
     float * __restrict__ dst = &d_experts[slot_idx * n_embd];
@@ -288,7 +318,8 @@ static bool ggml_cuda_try_qwen4_moe_dev_route(ggml_backend_cuda_context & ctx, g
         (const int32_t *) src_ids->data,
         (const float   *) src_cur->data,
         (int32_t       *) dst->data,
-        desc->d_seq,
+        desc->d_miss_seq,
+        desc->d_route_seq,
         desc->d_last_n_miss,
         desc->d_shared,
         desc->layer_idx,
@@ -313,7 +344,7 @@ static bool ggml_cuda_try_qwen4_moe_dev_merge(ggml_backend_cuda_context & ctx, g
 
     qwen4_moe_dev_merge_kernel<<<n_slots_out, 256, 0, ctx.stream()>>>(
         (float *) dst->data,
-        desc->d_seq,
+        desc->d_miss_seq,
         desc->d_last_n_miss,
         desc->d_shared,
         desc->layer_idx,

@@ -716,7 +716,21 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
             const char * flag = std::getenv("MI50_QWEN4_ROUTER_TOP8");
             return flag && std::strcmp(flag, "1") == 0;
         }();
-        if (enabled2) {
+        // topk_moe_q12_gfx906 launches one block per row; reject any cross-tensor memory aliasing
+        // that the single-block generic fusion check allows and fall back to the generic kernel.
+        const auto ranges_overlap = [](uintptr_t a_lo, uintptr_t a_hi, uintptr_t b_lo, uintptr_t b_hi) {
+            return a_lo < b_hi && b_lo < a_hi;
+        };
+        const uintptr_t logits_lo  = (uintptr_t) logits_d;
+        const uintptr_t logits_hi  = logits_lo  + (size_t) n_rows * 256 * sizeof(float);
+        const uintptr_t weights_lo = (uintptr_t) weights_d;
+        const uintptr_t weights_hi = weights_lo + (size_t) n_rows * 8 * sizeof(float);
+        const uintptr_t ids_lo     = (uintptr_t) ids_d;
+        const uintptr_t ids_hi     = ids_lo     + (size_t) ((n_rows - 1) * 256 + 8) * sizeof(int32_t);
+        const bool no_alias = !ranges_overlap(logits_lo, logits_hi, weights_lo, weights_hi) &&
+                              !ranges_overlap(logits_lo, logits_hi, ids_lo, ids_hi) &&
+                              !ranges_overlap(weights_lo, weights_hi, ids_lo, ids_hi);
+        if (enabled2 && no_alias) {
             const auto launch_params = ggml_cuda_kernel_launch_params(
                 dim3(n_rows, 1, 1), dim3(64, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, ctx.stream());
             ggml_cuda_kernel_launch(topk_moe_q12_gfx906, launch_params,

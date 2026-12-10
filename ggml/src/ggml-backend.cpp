@@ -565,6 +565,14 @@ void ggml_backend_tensor_get(const struct ggml_tensor * tensor, void * data, siz
     buf->iface.get_tensor(buf, tensor, data, offset, size);
 }
 
+bool ggml_backend_tensor_supports_get(const struct ggml_tensor * tensor) {
+    if (tensor == NULL) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    return buf != NULL && buf->iface.get_tensor != NULL;
+}
+
 void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size,
             size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_ASSERT(tensor);

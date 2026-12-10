@@ -14,6 +14,8 @@
 
 #include <array>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 struct llama_model;
@@ -59,6 +61,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    void synchronize_unlocked();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -123,6 +126,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_embeddings_nextn_tail_only(bool value);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -495,6 +499,24 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // Qwen4 MTP shared output.weight lease (synchronized per target/draft pair, never mutates consumer cross-thread)
+    struct mtp_head_lease {
+        std::recursive_mutex         mu;
+        ggml_tensor *                weight = nullptr;
+        std::vector<llama_context *> consumers;
+    };
+    struct mtp_head_consumer_guard {
+        llama_context *                 owner = nullptr;
+        std::shared_ptr<mtp_head_lease> lease;
+        ~mtp_head_consumer_guard();
+    };
+    std::shared_ptr<mtp_head_lease> mtp_head_owned_lease;
+    mtp_head_consumer_guard         mtp_head_consumer;
+
+    // If the borrowed shared head lease was revoked by source destruction, clear local graph cache and schedule re-reserve.
+    // Caller must hold a local strong ref to lease declared before lk so lk unlocks before lease is destroyed.
+    bool check_mtp_head_lease_locked(std::unique_lock<std::recursive_mutex> & lk);
 
     bool has_evaluated_once = false;
 

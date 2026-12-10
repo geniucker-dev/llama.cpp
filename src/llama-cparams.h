@@ -61,7 +61,8 @@ struct llama_cparams {
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
-    bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_nextn_dev;       // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_nextn_tail_only; // opt-in from MTP consumer: only last h_nextn row needed on output-less wide single-seq batches
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
@@ -74,4 +75,7 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // validated GPU output.weight borrowed from a paired Qwen4 target context under mtp_head_lease
+    ggml_tensor * mtp_head_weight;
 };

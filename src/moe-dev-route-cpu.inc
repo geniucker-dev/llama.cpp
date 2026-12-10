@@ -380,7 +380,7 @@ struct qwen4_moe_dev_cpu_pool {
     bool has_avx2 = false;
     bool has_avxvnni = false;
     qwen4_dev_layer_weights layers[QWEN4_MOE_DEV_MAX_LAYERS];
-    uint32_t last_req[QWEN4_MOE_DEV_MAX_LAYERS] = {};
+    uint64_t last_req[QWEN4_MOE_DEV_MAX_LAYERS] = {};
 
     // Current job state shared between dispatcher (worker 0) and helpers (workers 1..W-1)
     int32_t  job_il       = 0;
@@ -680,22 +680,30 @@ struct qwen4_moe_dev_cpu_pool {
         }
     }
 
+    bool is_running() const noexcept {
+        return !threads.empty() && !stop.load(std::memory_order_acquire);
+    }
+
     void shutdown() {
-        if (threads.empty()) {
-            return;
+        if (shared != nullptr) {
+            __atomic_store_n(&shared->abort_flag, 1u, __ATOMIC_RELEASE);
         }
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop.store(true, std::memory_order_release);
-            active.store(true, std::memory_order_release);
-        }
-        cv.notify_all();
-        for (auto & t : threads) {
-            if (t.joinable()) {
-                t.join();
+        if (!threads.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop.store(true, std::memory_order_release);
+                active.store(true, std::memory_order_release);
             }
+            cv.notify_all();
+            for (auto & t : threads) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+            threads.clear();
         }
-        threads.clear();
+        // Detach before dev_mem frees the mapped shared region so a second shutdown() in ~pool() never UAFs.
+        shared = nullptr;
     }
 
     ~qwen4_moe_dev_cpu_pool() {
@@ -962,10 +970,10 @@ struct qwen4_moe_dev_cpu_pool {
             }
 
             int found_il = -1;
-            uint32_t found_seq = 0;
+            uint64_t found_seq = 0;
             for (int off = 0; off < n_layers; ++off) {
                 const int il = (cursor + off) % n_layers;
-                const uint32_t req = __atomic_load_n(&shared->req_seqs[il], __ATOMIC_ACQUIRE);
+                const uint64_t req = __atomic_load_n(&shared->req_seqs[il], __ATOMIC_ACQUIRE);
                 if (req != last_req[il]) {
                     found_il  = il;
                     found_seq = req;
@@ -991,8 +999,8 @@ struct qwen4_moe_dev_cpu_pool {
             }
 
             if (found_il >= 0 && trace && (found_il == 0 || found_il == 39)) {
-                fprintf(stderr, "[dev-route] cpu got il=%d seq=%u nu=%u\n",
-                    found_il, found_seq, (unsigned) shared->layers[found_il].n_unique_miss);
+                fprintf(stderr, "[dev-route] cpu got il=%d seq=%llu nu=%u\n",
+                    found_il, (unsigned long long) found_seq, (unsigned) shared->layers[found_il].n_unique_miss);
             }
             idle_spins = 0;
             auto & slot = shared->layers[found_il];
@@ -1058,6 +1066,9 @@ struct qwen4_moe_dev_cpu_pool {
             __atomic_store_n(&slot.done_seq, found_seq, __ATOMIC_RELEASE);
             last_req[found_il] = found_seq;
             last_work = std::chrono::steady_clock::now();
+        }
+        if (shared != nullptr) {
+            __atomic_store_n(&shared->abort_flag, 1u, __ATOMIC_RELEASE);
         }
     }
 };

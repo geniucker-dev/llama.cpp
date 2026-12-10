@@ -22,12 +22,79 @@ extern void qwen4_moe_dev_abort_step(llama_moe_cache * cache);
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 
 #include "overlap.inc"
 #include "dflash-layer-input.h"
+
+static bool llama_mtp_share_head_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("MI50_QWEN4_MTP_SHARE_HEAD");
+        return env && std::strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool llama_tensors_exact_equal(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->buffer || !b->buffer || !a->data || !b->data) {
+        return false;
+    }
+    if (!ggml_backend_tensor_supports_get(a) || !ggml_backend_tensor_supports_get(b)) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(a);
+    if (nbytes == 0 || nbytes != ggml_nbytes(b)) {
+        return false;
+    }
+    constexpr size_t k_chunk = 4u * 1024u * 1024u; // 4 MiB chunks (~35 ms one-time full verification)
+    const size_t chunk = std::min(k_chunk, nbytes);
+    std::vector<uint8_t> buf_a(chunk);
+    std::vector<uint8_t> buf_b(chunk);
+    for (size_t off = 0; off < nbytes; off += chunk) {
+        const size_t n = std::min(chunk, nbytes - off);
+        ggml_backend_tensor_get(a, buf_a.data(), off, n);
+        ggml_backend_tensor_get(b, buf_b.data(), off, n);
+        if (std::memcmp(buf_a.data(), buf_b.data(), n) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+llama_context::mtp_head_consumer_guard::~mtp_head_consumer_guard() {
+    auto held = std::move(lease); // keeps lease->mu alive until after lock_guard unlocks
+    if (held != nullptr && owner != nullptr) {
+        std::lock_guard<std::recursive_mutex> lk(held->mu);
+        auto & consumers = held->consumers;
+        consumers.erase(std::remove(consumers.begin(), consumers.end(), owner), consumers.end());
+        owner->cparams.mtp_head_weight = nullptr;
+    }
+}
+
+bool llama_context::check_mtp_head_lease_locked(std::unique_lock<std::recursive_mutex> & lk) {
+    if (mtp_head_consumer.lease == nullptr) {
+        return true;
+    }
+    if (mtp_head_consumer.lease->weight != nullptr) {
+        return true;
+    }
+    // Source target context was destroyed: revoke shared weight locally and fall back to own model.output.
+    // Caller retains a local strong ref to lease until after lk unlocks.
+    cparams.mtp_head_weight = nullptr;
+    gf_res_prev_active      = nullptr;
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    mtp_head_consumer.lease.reset();
+    lk.unlock();
+    sched_need_reserve = true;
+    return false;
+}
 
 //
 // llama_context
@@ -218,9 +285,11 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
-    cparams.embeddings_layer_inp_dev = false;
-    cparams.embeddings_nextn_dev     = false;
-    cparams.ctx_state_src            = nullptr;
+    cparams.embeddings_layer_inp_dev    = false;
+    cparams.embeddings_nextn_dev        = false;
+    cparams.embeddings_nextn_tail_only  = false;
+    cparams.ctx_state_src               = nullptr;
+    cparams.mtp_head_weight             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -603,6 +672,63 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // Eagerly create an owned lease on Qwen4 target contexts so paired MTP drafts can borrow output.weight safely.
+        if (model.arch == LLM_ARCH_QWEN4EXP &&
+                cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                !model.no_alloc() &&
+                model.output && model.output->buffer && !ggml_backend_buffer_is_host(model.output->buffer)) {
+            mtp_head_owned_lease = std::make_shared<mtp_head_lease>();
+            mtp_head_owned_lease->weight = model.output;
+        }
+
+        // Bind paired Qwen4 target GPU output.weight for Slim MTP when explicitly enabled and fully verified byte-for-byte
+        if (llama_mtp_share_head_enabled() &&
+                model.arch == LLM_ARCH_QWEN4EXP &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                params.ctx_other != nullptr &&
+                params.ctx_other != this &&
+                params.ctx_other->mtp_head_owned_lease != nullptr &&
+                !model.no_alloc() &&
+                !params.ctx_other->model.no_alloc() &&
+                &params.ctx_other->model != &model &&
+                params.ctx_other->model.arch == LLM_ARCH_QWEN4EXP &&
+                params.ctx_other->model.vocab.n_tokens() == model.vocab.n_tokens()) {
+            const llama_model & tgt_model = params.ctx_other->model;
+            ggml_tensor * tgt_out         = tgt_model.output;
+            const ggml_tensor * dft_out   = model.output;
+            const bool layout_ok = tgt_out && dft_out &&
+                    tgt_out->buffer && !ggml_backend_buffer_is_host(tgt_out->buffer) &&
+                    tgt_out->type == dft_out->type &&
+                    ggml_are_same_shape(tgt_out, dft_out) &&
+                    ggml_are_same_stride(tgt_out, dft_out) &&
+                    tgt_model.w_scales.get(tgt_out) == nullptr &&
+                    tgt_model.w_scales.get_input(tgt_out) == nullptr &&
+                    model.w_scales.get(dft_out) == nullptr &&
+                    model.w_scales.get_input(dft_out) == nullptr;
+            bool backend_ok = false;
+            if (layout_ok) {
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tgt_out->buffer);
+                for (const auto & backend : backends) {
+                    if (ggml_backend_supports_buft(backend.get(), buft)) {
+                        backend_ok = true;
+                        break;
+                    }
+                }
+            }
+            if (layout_ok && backend_ok && llama_tensors_exact_equal(tgt_out, dft_out)) {
+                auto lease = params.ctx_other->mtp_head_owned_lease;
+                std::lock_guard<std::recursive_mutex> lk(lease->mu);
+                if (lease->weight == tgt_out) {
+                    lease->consumers.push_back(this);
+                    mtp_head_consumer.owner = this;
+                    mtp_head_consumer.lease = lease;
+                    cparams.mtp_head_weight = tgt_out;
+                    LLAMA_LOG_INFO("qwen4 slim-mtp: bound paired target GPU output.weight (verified %.2f MiB exact)\n",
+                            ggml_nbytes(tgt_out) / (1024.0 * 1024.0));
+                }
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -629,7 +755,32 @@ llama_context::~llama_context() {
         qwen4_moe_dev_abort_step(moe_cache.get());
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
-    synchronize();
+    if (auto held = std::move(mtp_head_consumer.lease)) {
+        std::lock_guard<std::recursive_mutex> lk(held->mu);
+        try {
+            synchronize_unlocked();
+        } catch (...) {
+        }
+        auto & consumers = held->consumers;
+        consumers.erase(std::remove(consumers.begin(), consumers.end(), this), consumers.end());
+        cparams.mtp_head_weight = nullptr;
+    } else {
+        synchronize_unlocked();
+    }
+    if (auto owned = std::move(mtp_head_owned_lease)) {
+        std::lock_guard<std::recursive_mutex> lk(owned->mu);
+        owned->weight = nullptr;
+        for (llama_context * consumer : owned->consumers) {
+            if (consumer == nullptr || !consumer->sched) {
+                continue;
+            }
+            try {
+                ggml_backend_sched_synchronize(consumer->sched.get());
+            } catch (...) {
+            }
+        }
+        owned->consumers.clear();
+    }
     if (qwen4_overlap_requested() || qwen4_full_bank_requested()) {
         qwen4_overlap_release(this);
     }
@@ -791,7 +942,18 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
-    synchronize();
+    auto held = mtp_head_consumer.lease;
+    std::unique_lock<std::recursive_mutex> head_lk;
+    if (held != nullptr) {
+        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
+    }
+
+    synchronize_unlocked();
+
+    if (held != nullptr) {
+        check_mtp_head_lease_locked(head_lk);
+        sched_need_reserve = false;
+    }
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -951,6 +1113,15 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
+    auto held = mtp_head_consumer.lease;
+    std::unique_lock<std::recursive_mutex> head_lk;
+    if (held != nullptr) {
+        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
+    }
+    synchronize_unlocked();
+}
+
+void llama_context::synchronize_unlocked() {
     if (!sched) {
         return;
     }
@@ -1034,6 +1205,13 @@ llama_memory_t llama_context::get_memory() const {
 bool llama_context::memory_update(bool optimize) {
     if (!memory) {
         return false;
+    }
+
+    auto held = mtp_head_consumer.lease;
+    std::unique_lock<std::recursive_mutex> head_lk;
+    if (held != nullptr) {
+        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
+        check_mtp_head_lease_locked(head_lk);
     }
 
     {
@@ -1455,6 +1633,13 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
         cparams.embeddings_nextn_dev = false;
         h_nextn_dev_alloc();
     }
+    if (!value || masked) {
+        cparams.embeddings_nextn_tail_only = false;
+    }
+}
+
+void llama_context::set_embeddings_nextn_tail_only(bool value) {
+    cparams.embeddings_nextn_tail_only = value && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -1861,6 +2046,15 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    auto held = mtp_head_consumer.lease;
+    std::unique_lock<std::recursive_mutex> head_lk;
+    if (held != nullptr) {
+        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
+        if (!check_mtp_head_lease_locked(head_lk)) {
+            sched_reserve();
+        }
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2331,6 +2525,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    if (auto held = mtp_head_consumer.lease) {
+        std::unique_lock<std::recursive_mutex> head_lk(held->mu);
+        check_mtp_head_lease_locked(head_lk);
+    }
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2430,6 +2629,48 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
+
+    // Only skip intermediate host h_nextn D2H rows when an MTP consumer explicitly opted in via
+    // llama_set_embeddings_nextn_tail_only() AND every sequence in the output-less logical batch
+    // has > 8 tokens (matching common_speculative_impl_draft_mtp::process() skip_seq[s]), copying
+    // only the final row of each sequence (works for both C=1 and C>=2 wide prefill chunks).
+    std::vector<int32_t> tail_only_last_idxs;
+    if (cparams.embeddings_nextn_tail_only && !cparams.embeddings_nextn_masked &&
+            n_outputs_all == 0 && n_tokens_all > 8 &&
+            batch_inp.tokens.size() == n_tokens_all) {
+        bool all_seqs_wide = true;
+        std::unordered_map<llama_seq_id, std::pair<int32_t, int32_t>> seq_stats;
+        for (uint32_t i = 0; i < n_tokens_all; ++i) {
+            const auto & tok = batch_inp.tokens[i];
+            if (tok.seq_ids.size() != 1) {
+                all_seqs_wide = false;
+                break;
+            }
+            const llama_seq_id s = *tok.seq_ids.begin();
+            if (s < 0) {
+                all_seqs_wide = false;
+                break;
+            }
+            auto & st = seq_stats[s];
+            st.first++;
+            st.second = (int32_t) i;
+        }
+        if (all_seqs_wide && !seq_stats.empty()) {
+            for (const auto & kv : seq_stats) {
+                if (kv.second.first <= 8) {
+                    all_seqs_wide = false;
+                    break;
+                }
+            }
+            if (all_seqs_wide) {
+                tail_only_last_idxs.reserve(seq_stats.size());
+                for (const auto & kv : seq_stats) {
+                    tail_only_last_idxs.push_back(kv.second.second);
+                }
+            }
+        }
+    }
+    const bool tail_only_h_batch = !tail_only_last_idxs.empty();
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -2596,13 +2837,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                static const bool tail_only_h = [] {
-                    const char * env = std::getenv("MI50_QWEN4_MTP_TAIL_ONLY");
-                    return env && std::strcmp(env, "1") == 0;
-                }();
-                if (tail_only_h && !masked && n_outputs == 0 && n_rows > 8) {
-                    const size_t last_off = (size_t) (n_rows - 1) * n_embd * sizeof(float);
-                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + (size_t)(n_rows - 1) * n_embd, last_off, n_embd * sizeof(float));
+                if (tail_only_h_batch) {
+                    GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == (size_t) n_rows);
+                    for (int64_t r = 0; r < n_rows; ++r) {
+                        const int32_t bidx = ubatch.data->batch_idxs[(size_t) r];
+                        if (std::find(tail_only_last_idxs.begin(), tail_only_last_idxs.end(), bidx) != tail_only_last_idxs.end()) {
+                            const size_t row_off = (size_t) r * n_embd * sizeof(float);
+                            ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out + (size_t) r * n_embd, row_off, n_embd * sizeof(float));
+                        }
+                    }
                 } else {
                     ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 }
@@ -3096,6 +3339,13 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    auto held = mtp_head_consumer.lease;
+    std::unique_lock<std::recursive_mutex> head_lk;
+    if (held != nullptr) {
+        head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
+        check_mtp_head_lease_locked(head_lk);
+    }
+
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -4487,6 +4737,13 @@ void llama_context::opt_epoch_iter(
 
             n_outputs = ubatch.n_tokens;
 
+            auto held = mtp_head_consumer.lease;
+            std::unique_lock<std::recursive_mutex> head_lk;
+            if (held != nullptr) {
+                head_lk = std::unique_lock<std::recursive_mutex>(held->mu);
+                check_mtp_head_lease_locked(head_lk);
+            }
+
             if (!mctx->apply()) {
                 LLAMA_LOG_ERROR("%s: failed to update the memory context\n", __func__);
                 break;
@@ -4906,6 +5163,10 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_embeddings_nextn_tail_only(llama_context * ctx, bool value) {
+    ctx->set_embeddings_nextn_tail_only(value);
 }
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {

@@ -3492,21 +3492,34 @@ static int ggml_cuda_graph_chunk_size() {
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
-    cudaGraph_t cuda_graph = nullptr;
-    CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+static void ggml_cuda_graph_launch_chunk(
+        ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx, bool * stream_capturing) {
+    struct graph_holder {
+        cudaGraph_t handle = nullptr;
+        ~graph_holder() {
+            if (handle != nullptr) {
+                (void) cudaGraphDestroy(handle);
+            }
+        }
+    };
+    graph_holder captured;
+    CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &captured.handle));
+    if (stream_capturing != nullptr) {
+        *stream_capturing = false;
+    }
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device, cuda_ctx->stream());
+        ggml_cuda_graph_update_executable(graph->instances[idx], captured.handle, cuda_ctx->device, cuda_ctx->stream());
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, captured.handle, nullptr, nullptr, 0));
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(captured.handle, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     }
-    CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+    CUDA_CHECK(cudaGraphDestroy(captured.handle));
+    captured.handle = nullptr;
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 }
@@ -3515,7 +3528,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 static void ggml_cuda_graph_evaluate_and_capture(
         ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required
 #ifdef USE_CUDA_GRAPH
-        , ggml_cuda_graph * graph
+        , ggml_cuda_graph * graph, bool * stream_capturing, bool * capture_disarmed
 #endif
 ) {
     bool graph_evaluated_or_captured = false;
@@ -3621,14 +3634,38 @@ static void ggml_cuda_graph_evaluate_and_capture(
                 stream_ctx.concurrent_events.clear();
             }
 
+            // Best-effort join of any forked concurrent streams if an exception unwinds mid-region,
+            // ensuring stream 0 can end capture cleanly and never leaving curr_stream_no on a child stream.
+            struct concurrent_region_unwind_guard {
+                ggml_backend_cuda_context *     cuda_ctx;
+                bool &                          active;
+                ggml_cuda_concurrent_event *&   ev;
+                ~concurrent_region_unwind_guard() {
+                    if (active && ev != nullptr) {
+                        cudaStream_t main_stream = cuda_ctx->stream(cuda_ctx->device, 0);
+                        for (int k = 1; k <= ev->n_streams; ++k) {
+                            (void) cudaEventRecord(ev->join_events[k - 1], cuda_ctx->stream(cuda_ctx->device, k));
+                            (void) cudaStreamWaitEvent(main_stream, ev->join_events[k - 1]);
+                        }
+                        (void) cudaGetLastError();
+                        active = false;
+                        ev     = nullptr;
+                    }
+                    cuda_ctx->curr_stream_no = 0;
+                }
+            } region_guard{cuda_ctx, is_concurrent_event_active, concurrent_event};
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++, stream_capturing);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    if (stream_capturing != nullptr) {
+                        *stream_capturing = true;
+                    }
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
@@ -3729,7 +3766,7 @@ static void ggml_cuda_graph_evaluate_and_capture(
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++, stream_capturing);
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -3746,9 +3783,14 @@ static void ggml_cuda_graph_evaluate_and_capture(
             }
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
-            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
-            if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
-                ggml_cuda_lock_cv.notify_all();
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                    ggml_cuda_lock_cv.notify_all();
+                }
+            }
+            if (capture_disarmed != nullptr) {
+                *capture_disarmed = true;
             }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
@@ -3789,6 +3831,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     qwen4_q8_1_cache_clear(cuda_ctx, false);
     qwen4_mmq_q8_1_cache_clear(cuda_ctx, false);
+
+    // Declared before capture_guard so caches clear only AFTER stream capture has ended on exception unwind.
+    struct qwen4_q8_1_cache_scope_guard {
+        ggml_backend_cuda_context * ctx;
+        ~qwen4_q8_1_cache_scope_guard() {
+            qwen4_q8_1_cache_clear(ctx, false);
+            qwen4_mmq_q8_1_cache_clear(ctx, false);
+        }
+    } q8_cache_guard{cuda_ctx};
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3835,27 +3886,95 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    struct cuda_graph_capture_guard {
+        ggml_backend_cuda_context * cuda_ctx = nullptr;
+#ifdef USE_CUDA_GRAPH
+        ggml_cuda_graph *           graph    = nullptr;
+#endif
+        bool lock_held        = false;
+        bool stream_capturing = false;
+        bool disarmed         = false;
+
+        ~cuda_graph_capture_guard() {
+            if (cuda_ctx != nullptr) {
+                // Always restore stream 0, even on direct-eval (non-capture) exceptions inside a concurrent region.
+                cuda_ctx->curr_stream_no = 0;
+            }
+            if (disarmed || !lock_held || cuda_ctx == nullptr) {
+                return;
+            }
+            bool capture_ended_cleanly = true;
+            if (stream_capturing) {
+                cudaGraph_t aborted_graph = nullptr;
+                const cudaError_t end_err = cudaStreamEndCapture(cuda_ctx->stream(cuda_ctx->device, 0), &aborted_graph);
+                if (aborted_graph != nullptr) {
+                    (void) cudaGraphDestroy(aborted_graph);
+                }
+                (void) cudaGetLastError();
+                capture_ended_cleanly = (end_err == cudaSuccess);
+                if (!capture_ended_cleanly) {
+                    GGML_LOG_WARN("%s: cudaStreamEndCapture during exception unwind returned %d; skipping deferred pool flush\n",
+                            __func__, (int) end_err);
+                }
+                stream_capturing = false;
+            }
+#ifdef USE_CUDA_GRAPH
+            cuda_ctx->active_capture_graph_key = nullptr;
+            if (graph != nullptr) {
+                for (auto & inst : graph->instances) {
+                    if (inst.handle != nullptr) {
+                        (void) cudaGraphExecDestroy(inst);
+                    }
+                }
+                graph->instances.clear();
+                graph->warmup_complete = false;
+                graph->uid = 0;
+            }
+#endif
+            if (capture_ended_cleanly) {
+                for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+                    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                        if (cuda_ctx->pools[d][s]) {
+                            cuda_ctx->pools[d][s]->flush_deferred_frees();
+                        }
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+            if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                ggml_cuda_lock_cv.notify_all();
+            }
+            lock_held = false;
+        }
+    } capture_guard;
+    capture_guard.cuda_ctx = cuda_ctx;
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
+#ifdef USE_CUDA_GRAPH
+        capture_guard.graph = graph;
+#endif
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
+        capture_guard.lock_held = true;
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+        capture_guard.stream_capturing = true;
 #ifdef USE_CUDA_GRAPH
         cuda_ctx->active_capture_graph_key = graph_key;
 #endif
     }
 
 #ifdef USE_CUDA_GRAPH
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, use_cuda_graph ? graph : nullptr);
+    ggml_cuda_graph_evaluate_and_capture(
+            cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required,
+            use_cuda_graph ? graph : nullptr, &capture_guard.stream_capturing, &capture_guard.disarmed);
 #else
     GGML_UNUSED(graph_key);
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required);
 #endif
-    qwen4_q8_1_cache_clear(cuda_ctx, false);
-    qwen4_mmq_q8_1_cache_clear(cuda_ctx, false);
 
     return GGML_STATUS_SUCCESS;
 }
@@ -5152,11 +5271,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_get_features;
     }
 #ifdef GGML_USE_HIP
-    if (strcmp(name, "qwen4_moe_dev_alloc_v1") == 0) {
-        return (void *)qwen4_moe_dev_alloc_v1;
+    if (strcmp(name, "qwen4_moe_dev_alloc_v2") == 0) {
+        return (void *)qwen4_moe_dev_alloc_v2;
     }
-    if (strcmp(name, "qwen4_moe_dev_free_v1") == 0) {
-        return (void *)qwen4_moe_dev_free_v1;
+    if (strcmp(name, "qwen4_moe_dev_free_v2") == 0) {
+        return (void *)qwen4_moe_dev_free_v2;
     }
 #endif
     return nullptr;

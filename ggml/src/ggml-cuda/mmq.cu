@@ -718,7 +718,7 @@ void ggml_cuda_mul_mat_q(
     if (moe_cache_hit) {
         // Reuse the exact (ids_dst, tile_spec, src1_q8_1) bundle together; only zero skipped (-1) dst rows if any exist.
         ggml_cuda_mm_ids_zero_skipped((const int32_t *) ids->data, neg_count_ptr, dst_d,
-            ne12, n_expert_used, si1, ne0, s1, s2, stream);
+            ne02, ne12, n_expert_used, si1, ne0, s1, s2, stream);
         CUDA_CHECK(cudaGetLastError());
     } else {
         ids_dst_owned   = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool(), ne_get_rows + J_best - 1);
