@@ -10,7 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
-extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq);
+extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq, bool has_dev_route);
 extern void qwen4_moe_dev_post_sync(llama_moe_cache * cache);
 extern void qwen4_moe_dev_abort_step(llama_moe_cache * cache);
 #include "llama-ext.h"
@@ -1913,7 +1913,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     if (moe_cache) {
-        qwen4_moe_dev_pre_step(moe_cache.get(), ubatch.n_tokens, ubatch.n_seqs_unq >= 2);
+        qwen4_moe_dev_pre_step(moe_cache.get(), ubatch.n_tokens, ubatch.n_seqs_unq >= 2, res->has_moe_dev_route);
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {

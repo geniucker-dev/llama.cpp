@@ -278,6 +278,7 @@ struct qwen4_moe_dev_cpu_pool {
     qwen4_moe_dev_shared * shared = nullptr;
     int n_layers = 0;
     int n_workers = 13;
+    bool use_hybrid_chunks = false;
     bool has_avx2 = false;
     bool has_avxvnni = false;
     qwen4_dev_layer_weights layers[QWEN4_MOE_DEV_MAX_LAYERS];
@@ -369,6 +370,15 @@ struct qwen4_moe_dev_cpu_pool {
         const int hw = (int) std::thread::hardware_concurrency();
         if (hw > 0 && req_threads > hw) {
             req_threads = hw;
+        }
+        cpu_set_t avail;
+        CPU_ZERO(&avail);
+        if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
+            const int n_avail = CPU_COUNT(&avail);
+            if (n_avail > 0 && req_threads > n_avail) {
+                req_threads = n_avail;
+            }
+            use_hybrid_chunks = (n_avail >= 16);
         }
         n_workers = req_threads;
         return true;
@@ -578,7 +588,7 @@ struct qwen4_moe_dev_cpu_pool {
     void run_slice(int wid) {
         const auto & lw = layers[job_il];
         const int nu = job_n_unique;
-        const bool is_pcore = (wid < 5);
+        const bool is_pcore = use_hybrid_chunks && (wid < 5);
         if (job_phase == 1) {
             const int total = nu * job_n_ff;
             const int n_embd = job_n_embd;

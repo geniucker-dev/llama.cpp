@@ -1173,6 +1173,7 @@ struct llama_moe_cache::impl {
         dev_route_enabled = !no_alloc && dev_env && std::strcmp(dev_env, "1") == 0 &&
                 this->cpu_share > 0.0f && devices.size() == 1 &&
                 model.layers.size() <= (size_t) QWEN4_MOE_DEV_MAX_LAYERS &&
+                model.hparams.n_expert <= 256 &&
                 std::strcmp(ggml_backend_name(devices.front().backend), "ROCm0") == 0;
         if (const char * sp = std::getenv("MI50_QWEN4_MOE_SWAP_PERIOD")) {
             const int v = std::atoi(sp); if (v >= 1 && v <= 64) dev_swap_period = v;
@@ -2444,21 +2445,23 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void dev_pre_step(int64_t n_tokens, bool multi_seq) {
+    void dev_pre_step(int64_t n_tokens, bool multi_seq, bool has_dev_route) {
         if (!dev_route_enabled) {
             return;
         }
         if (dev_cpu_pool.trace) {
-            fprintf(stderr, "[dev-route] pre_step n_tokens=%lld multi_seq=%d\n", (long long) n_tokens, (int) multi_seq);
+            fprintf(stderr, "[dev-route] pre_step n_tokens=%lld multi_seq=%d has_dev_route=%d\n",
+                (long long) n_tokens, (int) multi_seq, (int) has_dev_route);
         }
+        const bool use_dev_route = has_dev_route && n_tokens <= QWEN4_MOE_DEV_MAX_ROWS;
         if (dev_step_pending) {
-            // Settle any previous unsynchronized small ubatch before launching the next ubatch so
-            // shared route_ids/multi_seq cannot be overwritten (and before a large ubatch can mutate
-            // host slot_maps in copy()). Skip async swaps when transitioning to a large ubatch.
+            // Settle any previous unsynchronized dev-route ubatch before launching the next ubatch so
+            // shared route_ids/multi_seq cannot be overwritten (and before a fallback/large ubatch can
+            // mutate host slot_maps in copy()). Skip async swaps when transitioning off dev-route.
             dev_drain_gpu_and_cpu();
-            dev_post_sync(/*allow_swaps=*/n_tokens <= QWEN4_MOE_DEV_MAX_ROWS, /*keep_active=*/false);
+            dev_post_sync(/*allow_swaps=*/use_dev_route, /*keep_active=*/false);
         }
-        if (n_tokens <= QWEN4_MOE_DEV_MAX_ROWS) {
+        if (use_dev_route) {
             dev_step_multi_seq = multi_seq;
             dev_step_had_route = false;
             dev_step_pending = true;
@@ -2672,7 +2675,9 @@ struct llama_moe_cache::impl {
                         if (key >= 0) {
                             const int32_t vil = g.lru.key_layer(key);
                             const int32_t ve  = g.lru.key_expert(key);
-                            vics.push_back({ dev_score[vil][ve], s });
+                            if (vil >= 0 && (size_t) vil < dev_score.size() && ve >= 0 && (size_t) ve < dev_score[vil].size()) {
+                                vics.push_back({ dev_score[vil][ve], s });
+                            }
                         }
                     }
                     const size_t v_max = std::min(k_max, vics.size());
@@ -2761,13 +2766,13 @@ struct llama_moe_cache::impl {
     }
 };
 
-extern void qwen4_moe_dev_register_impl(const llama_moe_cache * c, void * p, void (*pre)(void *, int64_t, bool), void (*post)(void *), void (*abort_fn)(void *));
+extern void qwen4_moe_dev_register_impl(const llama_moe_cache * c, void * p, void (*pre)(void *, int64_t, bool, bool), void (*post)(void *), void (*abort_fn)(void *));
 extern void qwen4_moe_dev_unregister_impl(const llama_moe_cache * c);
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
     qwen4_moe_dev_register_impl(this, pimpl.get(),
-        [](void * o, int64_t nt, bool ms) { static_cast<impl *>(o)->dev_pre_step(nt, ms); },
+        [](void * o, int64_t nt, bool ms, bool hdr) { static_cast<impl *>(o)->dev_pre_step(nt, ms, hdr); },
         [](void * o) { static_cast<impl *>(o)->dev_post_sync(); },
         [](void * o) { static_cast<impl *>(o)->dev_abort_step(); });
 }
@@ -2955,6 +2960,9 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         merged->op_params[3] = il;
         std::memcpy((char *) merged->op_params + 16, &desc_ptr, sizeof(desc_ptr));
         ggml_backend_sched_set_tensor_backend(g.sched, merged, be);
+        if (g.res) {
+            g.res->has_moe_dev_route = true;
+        }
         return merged;
     }
 
@@ -3022,9 +3030,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
 }
 
 static std::mutex g_qwen4_dev_cache_mu;
-struct qwen4_dev_hooks { void * obj; void (*pre)(void *, int64_t, bool); void (*post)(void *); void (*abort_fn)(void *); };
+struct qwen4_dev_hooks { void * obj; void (*pre)(void *, int64_t, bool, bool); void (*post)(void *); void (*abort_fn)(void *); };
 static std::unordered_map<const llama_moe_cache *, qwen4_dev_hooks> g_qwen4_dev_cache_map;
-void qwen4_moe_dev_register_impl(const llama_moe_cache * c, void * p, void (*pre)(void *, int64_t, bool), void (*post)(void *), void (*abort_fn)(void *)) {
+void qwen4_moe_dev_register_impl(const llama_moe_cache * c, void * p, void (*pre)(void *, int64_t, bool, bool), void (*post)(void *), void (*abort_fn)(void *)) {
     std::lock_guard<std::mutex> lk(g_qwen4_dev_cache_mu);
     g_qwen4_dev_cache_map[c] = { p, pre, post, abort_fn };
 }
@@ -3033,11 +3041,11 @@ void qwen4_moe_dev_unregister_impl(const llama_moe_cache * c) {
     g_qwen4_dev_cache_map.erase(c);
 }
 
-extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq);
+extern void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq, bool has_dev_route);
 extern void qwen4_moe_dev_post_sync(llama_moe_cache * cache);
 extern void qwen4_moe_dev_abort_step(llama_moe_cache * cache);
 
-void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq) {
+void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool multi_seq, bool has_dev_route) {
     if (!cache) return;
     qwen4_dev_hooks h = {};
     {
@@ -3045,7 +3053,7 @@ void qwen4_moe_dev_pre_step(llama_moe_cache * cache, int64_t n_tokens, bool mult
         auto it = g_qwen4_dev_cache_map.find(cache);
         if (it != g_qwen4_dev_cache_map.end()) h = it->second;
     }
-    if (h.pre) h.pre(h.obj, n_tokens, multi_seq);
+    if (h.pre) h.pre(h.obj, n_tokens, multi_seq, has_dev_route);
 }
 
 void qwen4_moe_dev_post_sync(llama_moe_cache * cache) {
