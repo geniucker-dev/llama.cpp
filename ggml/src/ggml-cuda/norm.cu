@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "mmvq.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -841,6 +842,58 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
+static __device__ __forceinline__ void qwen4_store_q8_1_from_f4(
+        const float4 r, block_q8_1 * __restrict__ y_base, const int64_t block_idx_q8, const int lane8) {
+    float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+#if defined(GGML_USE_HIP)
+    amax = fmaxf(amax, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(amax));
+    amax = fmaxf(amax, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(amax));
+    amax = fmaxf(amax, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(amax));
+#else
+    amax = warp_reduce_max<8>(amax);
+#endif
+    const float d = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(r.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(r.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
+    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+    sum = warp_reduce_sum<8>(sum);
+    const int32_t packed =
+        ((int32_t) (uint8_t) q0) |
+        (((int32_t) (uint8_t) q1) << 8) |
+        (((int32_t) (uint8_t) q2) << 16) |
+        (((int32_t) (uint8_t) q3) << 24);
+    ((int32_t *) y_base[block_idx_q8].qs)[lane8] = packed;
+    if (lane8 == 0) {
+        y_base[block_idx_q8].ds = make_half2(d, d * sum);
+    }
+}
+
+static __global__ void rms_norm_mul_f32_2048_q8_1(
+        const float * __restrict__ x, const float * __restrict__ mul,
+        float * __restrict__ dst, block_q8_1 * __restrict__ dst_q8_1,
+        const int64_t stride_row, const float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x; // 0..511 (512 float4 = 2048 floats)
+    extern __shared__ float s_sum[];
+
+    const float4 * xc4   = (const float4 *) (x + row * stride_row);
+    const float4 * mul4  = (const float4 *) mul;
+    float4 *       dstc4 = (float4 *) (dst + row * 2048);
+
+    const float4 xv = xc4[tid];
+    float tmp = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    tmp = block_reduce<block_reduce_method::SUM, 512>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / 2048.0f + eps);
+
+    const float4 m = mul4[tid];
+    const float4 r = make_float4(scale * xv.x * m.x, scale * xv.y * m.y, scale * xv.z * m.z, scale * xv.w * m.w);
+    dstc4[tid] = r;
+
+    qwen4_store_q8_1_from_f4(r, dst_q8_1 + row * (2048 / QK8_1), tid >> 3, tid & 7);
+}
+
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
@@ -886,6 +939,19 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nrows     = mul_src->ne[1];
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
+
+    if (rms_norm_src->type == GGML_TYPE_F32 && mul_tensor->type == GGML_TYPE_F32 &&
+            ne00 == 2048 && ne01 >= 1 && ne01 <= 8 && ne02 == 1 && ne03 == 1 &&
+            mul_ncols == 2048 && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
+            ggml_is_contiguous(mul_tensor) && (s01 & 3) == 0 &&
+            (((uintptr_t) rms_norm_src->data | (uintptr_t) mul_src->data | (uintptr_t) mul_tensor->data) & 15) == 0) {
+        if (char * q8_ptr = qwen4_q8_1_cache_prealloc_contig(ctx, mul_tensor, stream)) {
+            rms_norm_mul_f32_2048_q8_1<<<(uint32_t) ne01, 512, 32 * sizeof(float), stream>>>(
+                (const float *) rms_norm_src->data, (const float *) mul_src->data,
+                (float *) mul_tensor->data, (block_q8_1 *) q8_ptr, s01, eps);
+            return;
+        }
+    }
 
     rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
         rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,

@@ -8,7 +8,7 @@
 namespace {
 struct qwen4_q8_1_cache {
     using key_t = std::array<int64_t, 12>;
-    static constexpr size_t capacity = 8;
+    static constexpr size_t capacity = 16;
     struct entry {
         key_t                                       key;
         std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc;
@@ -28,7 +28,56 @@ struct qwen4_q8_1_cache {
 };
 std::mutex g_q8_1_mu;
 std::unordered_map<const ggml_backend_cuda_context *, qwen4_q8_1_cache> g_q8_1_caches;
+
+static bool qwen4_q8_1_cache_disabled() {
+    static const bool off = [] {
+        const char * e = std::getenv("GGML_CUDA_NO_Q8_1_CACHE");
+        return e && strcmp(e, "1") == 0;
+    }();
+    return off;
+}
+
+static inline const ggml_tensor * qwen4_q8_1_view_root(const ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static inline qwen4_q8_1_cache::key_t qwen4_q8_1_make_contig_key(
+        const ggml_tensor * t, int64_t total_elems, cudaStream_t stream) {
+    const ggml_tensor * root = qwen4_q8_1_view_root(t);
+    return {
+        (int64_t) (uintptr_t) root, (int64_t) (uintptr_t) t->data, (int64_t) t->type,
+        total_elems, 0, 0, 0, 0, 0, 0, 0, (int64_t) (uintptr_t) stream
+    };
+}
 } // namespace
+
+char * qwen4_q8_1_cache_prealloc_contig(ggml_backend_cuda_context & ctx, const ggml_tensor * t, cudaStream_t stream) {
+    if (qwen4_q8_1_cache_disabled() || !t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        return nullptr;
+    }
+    const int64_t total_elems = ggml_nelements(t);
+    if (total_elems <= 0 || (total_elems % MATRIX_ROW_PADDING) != 0) {
+        return nullptr;
+    }
+    const auto key = qwen4_q8_1_make_contig_key(t, total_elems, stream);
+    {
+        std::lock_guard<std::mutex> lk(g_q8_1_mu);
+        if (char * existing = g_q8_1_caches[&ctx].find(key)) {
+            return existing;
+        }
+    }
+    const size_t nbytes = (size_t) (total_elems / QK8_1) * sizeof(block_q8_1);
+    auto owned = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes);
+    char * ptr = owned->get();
+    {
+        std::lock_guard<std::mutex> lk(g_q8_1_mu);
+        g_q8_1_caches[&ctx].insert(key, std::move(owned));
+    }
+    return ptr;
+}
 
 void qwen4_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry) {
     std::lock_guard<std::mutex> lk(g_q8_1_mu);
@@ -1794,14 +1843,14 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t q_s11 = src1->nb[1] / ts_src1;
     const int64_t q_s12 = src1->nb[2] / ts_src1;
     const int64_t q_s13 = src1->nb[3] / ts_src1;
-    static const bool q8_1_cache_off = [] {
-        const char * e = std::getenv("GGML_CUDA_NO_Q8_1_CACHE");
-        return e && strcmp(e, "1") == 0;
-    }();
-    const qwen4_q8_1_cache::key_t q8_1_key = {
-        (int64_t) (uintptr_t) src1, (int64_t) (uintptr_t) src1->data, (int64_t) src1->type,
-        ne10, ne11, ne12, ne13, q_s11, q_s12, q_s13, ne10_padded, (int64_t) (uintptr_t) stream
-    };
+    const bool q8_1_cache_off = qwen4_q8_1_cache_disabled();
+    const bool contig_unpadded = ggml_is_contiguous(src1) && ne10_padded == ne10;
+    const qwen4_q8_1_cache::key_t q8_1_key = contig_unpadded
+        ? qwen4_q8_1_make_contig_key(src1, ggml_nelements(src1), stream)
+        : qwen4_q8_1_cache::key_t{
+            (int64_t) (uintptr_t) src1, (int64_t) (uintptr_t) src1->data, (int64_t) src1->type,
+            ne10, ne11, ne12, ne13, q_s11, q_s12, q_s13, ne10_padded, (int64_t) (uintptr_t) stream
+        };
     std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_owned;
     char * src1_q8_1_ptr = nullptr;
     if (!q8_1_cache_off) {

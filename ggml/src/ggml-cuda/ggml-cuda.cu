@@ -891,8 +891,17 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     // Sweep every 5s during active use, evicting graphs unused for at least 10s.
     if (time_now >= next_graph_eviction_time) {
         next_graph_eviction_time = time_now + 5'000'000;
+        bool synced = false;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+#ifdef GGML_USE_HIP
+                if (!synced && !it->second->instances.empty()) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream()));
+                    synced = true;
+                }
+#else
+                GGML_UNUSED(synced);
+#endif
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -902,6 +911,23 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+#ifdef GGML_USE_HIP
+        // Bound multi-shape HIP graph cache to 16 entries, evicting LRU safely.
+        if (cuda_graphs.size() >= 16) {
+            auto oldest = cuda_graphs.end();
+            for (auto cand = cuda_graphs.begin(); cand != cuda_graphs.end(); ++cand) {
+                if (oldest == cuda_graphs.end() || cand->second->last_used_time < oldest->second->last_used_time) {
+                    oldest = cand;
+                }
+            }
+            if (oldest != cuda_graphs.end()) {
+                if (!oldest->second->instances.empty()) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream()));
+                }
+                cuda_graphs.erase(oldest);
+            }
+        }
+#endif
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
@@ -1000,9 +1026,11 @@ static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
 extern void qwen4_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry);
+extern void qwen4_mmq_q8_1_cache_clear(const ggml_backend_cuda_context * ctx, bool erase_entry);
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     qwen4_q8_1_cache_clear(this, true);
+    qwen4_mmq_q8_1_cache_clear(this, true);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -3176,7 +3204,39 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+    if (!cgraph || cgraph->n_nodes <= 0) {
+        return nullptr;
+    }
+#ifdef GGML_USE_HIP
+    // Key HIP graphs by (nodes[0], n_nodes, representative node shapes) so variable
+    // decode/draft batch sizes (e.g., MTP 1/2-row or dynamic p_min 1..4-row verify)
+    // each keep their own resident graph instead of thrashing and re-capturing.
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix((uintptr_t) cgraph->nodes[0]);
+    mix((uint64_t) cgraph->n_nodes);
+    const int idxs[5] = {
+        0,
+        cgraph->n_nodes / 4,
+        cgraph->n_nodes / 2,
+        (3 * cgraph->n_nodes) / 4,
+        cgraph->n_nodes - 1,
+    };
+    for (int idx : idxs) {
+        const ggml_tensor * t = cgraph->nodes[idx];
+        mix((uint64_t) t->op);
+        mix((uint64_t) t->ne[0]);
+        mix((uint64_t) t->ne[1]);
+        mix((uint64_t) t->ne[2]);
+        mix((uint64_t) t->ne[3]);
+    }
+    return (const void *) (uintptr_t) h;
+#else
     return cgraph->nodes[0];
+#endif
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -3255,7 +3315,19 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device, cudaStream_t stream) {
+#ifdef GGML_USE_HIP
+    GGML_UNUSED(device);
+    // ROCm 6.3.4 hipGraphExecUpdate can segfault on repeated/shape-changing updates;
+    // drain the stream and instantiate cleanly instead.
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaGraphExecDestroy(instance));
+    instance.handle = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+    return;
+#else
+    GGML_UNUSED(stream);
+#endif
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -3311,7 +3383,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device, cuda_ctx->stream());
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
@@ -3586,6 +3658,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     qwen4_q8_1_cache_clear(cuda_ctx, false);
+    qwen4_mmq_q8_1_cache_clear(cuda_ctx, false);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3644,6 +3717,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
     qwen4_q8_1_cache_clear(cuda_ctx, false);
+    qwen4_mmq_q8_1_cache_clear(cuda_ctx, false);
 
     return GGML_STATUS_SUCCESS;
 }

@@ -57,7 +57,9 @@ struct qwen4_moe_dev_cpu_pool {
     int32_t  job_n_unique = 0;
     int32_t  job_n_embd   = 0;
     int32_t  job_n_ff     = 0;
-    int32_t  job_phase    = 0; // 1 = gate+up+swiglu, 2 = down
+    int32_t  job_phase    = 0; // 1 = gate+up+swiglu, 2 = down, 3 = parallel q_hid quant
+    int32_t  job_n_out    = 0;
+    int32_t  job_oi_list[QWEN4_MOE_DEV_MAX_SLOTS] = {};
     int32_t  job_exp[QWEN4_MOE_DEV_MAX_SLOTS] = {};
     uint32_t job_mask[QWEN4_MOE_DEV_MAX_SLOTS] = {};
     int32_t  job_out[QWEN4_MOE_DEV_MAX_SLOTS][QWEN4_MOE_DEV_MAX_ROWS] = {};
@@ -235,20 +237,27 @@ struct qwen4_moe_dev_cpu_pool {
         shutdown();
     }
 
-    void run_slice(int /*wid*/) {
+    void run_slice(int wid) {
         const auto & lw = layers[job_il];
         const int nu = job_n_unique;
+        const bool is_pcore = (wid < 5);
         if (job_phase == 1) {
             const int total = nu * job_n_ff;
             const int n_embd = job_n_embd;
             const int n_ff   = job_n_ff;
-            constexpr int CHUNK = 32;
+            const int tail_at = (total * 2) / 3;
+            const int big_chunk = is_pcore ? 16 : 8;
             for (;;) {
-                const int r0 = next_item.fetch_add(CHUNK, std::memory_order_relaxed);
+                const int cur = next_item.load(std::memory_order_relaxed);
+                if (cur >= total) {
+                    break;
+                }
+                const int chunk = (cur < tail_at) ? big_chunk : 4;
+                const int r0 = next_item.fetch_add(chunk, std::memory_order_relaxed);
                 if (r0 >= total) {
                     break;
                 }
-                const int r1 = (r0 + CHUNK < total) ? (r0 + CHUNK) : total;
+                const int r1 = (r0 + chunk < total) ? (r0 + chunk) : total;
                 for (int item = r0; item < r1; ++item) {
                     const int u = item / n_ff;
                     const int r = item % n_ff;
@@ -256,6 +265,18 @@ struct qwen4_moe_dev_cpu_pool {
                     const uint32_t mask = job_mask[u];
                     const uint8_t * wg = lw.data[0] + (size_t) e * lw.nb2[0] + (size_t) r * lw.nb1[0];
                     const uint8_t * wu = lw.data[1] + (size_t) e * lw.nb2[1] + (size_t) r * lw.nb1[1];
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (item + 1 < r1 && r + 1 < n_ff) {
+                        const uint8_t * wg_n = wg + lw.nb1[0];
+                        const uint8_t * wu_n = wu + lw.nb1[1];
+                        _mm_prefetch((const char *) wg_n,       _MM_HINT_T0);
+                        _mm_prefetch((const char *) (wg_n + 256), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (wg_n + 512), _MM_HINT_T0);
+                        _mm_prefetch((const char *) wu_n,       _MM_HINT_T0);
+                        _mm_prefetch((const char *) (wu_n + 256), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (wu_n + 512), _MM_HINT_T0);
+                    }
+#endif
                     for (uint32_t m = mask; m; m &= m - 1) {
                         const int rr = __builtin_ctz(m);
                         float g = 0.0f, up = 0.0f;
@@ -265,24 +286,48 @@ struct qwen4_moe_dev_cpu_pool {
                     }
                 }
             }
+        } else if (job_phase == 3) {
+            const int n_out = job_n_out;
+            const int n_ff  = job_n_ff;
+            for (;;) {
+                const int idx = next_item.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= n_out) {
+                    break;
+                }
+                const int oi = job_oi_list[idx];
+                lw.qfn[2](hidden[oi], q_hid[oi], n_ff);
+            }
         } else if (job_phase == 2) {
             const int total = nu * job_n_embd;
             const int n_embd = job_n_embd;
             const int n_ff   = job_n_ff;
             float * cpu_out = shared->layers[job_il].cpu_out;
-            constexpr int CHUNK = 64;
+            const int tail_at = (total * 2) / 3;
+            const int big_chunk = is_pcore ? 32 : 16;
             for (;;) {
-                const int r0 = next_item.fetch_add(CHUNK, std::memory_order_relaxed);
+                const int cur = next_item.load(std::memory_order_relaxed);
+                if (cur >= total) {
+                    break;
+                }
+                const int chunk = (cur < tail_at) ? big_chunk : 8;
+                const int r0 = next_item.fetch_add(chunk, std::memory_order_relaxed);
                 if (r0 >= total) {
                     break;
                 }
-                const int r1 = (r0 + CHUNK < total) ? (r0 + CHUNK) : total;
+                const int r1 = (r0 + chunk < total) ? (r0 + chunk) : total;
                 for (int item = r0; item < r1; ++item) {
                     const int u = item / n_embd;
                     const int r = item % n_embd;
                     const int e = job_exp[u];
                     const uint32_t mask = job_mask[u];
                     const uint8_t * wd = lw.data[2] + (size_t) e * lw.nb2[2] + (size_t) r * lw.nb1[2];
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (item + 2 < r1 && r + 2 < n_embd) {
+                        const uint8_t * wd_n = wd + 2 * lw.nb1[2];
+                        _mm_prefetch((const char *) wd_n,       _MM_HINT_T0);
+                        _mm_prefetch((const char *) (wd_n + 256), _MM_HINT_T0);
+                    }
+#endif
                     for (uint32_t m = mask; m; m &= m - 1) {
                         const int rr = __builtin_ctz(m);
                         float val = 0.0f;
@@ -400,6 +445,7 @@ struct qwen4_moe_dev_cpu_pool {
                 job_n_ff     = lw.n_ff;
 
                 uint32_t union_mask = 0;
+                int n_out_cnt = 0;
                 const int nr = std::min((int) slot.n_rows, QWEN4_MOE_DEV_MAX_ROWS);
                 for (int u = 0; u < nu; ++u) {
                     job_exp[u]    = slot.miss_expert[u];
@@ -407,8 +453,15 @@ struct qwen4_moe_dev_cpu_pool {
                     for (int rr = 0; rr < nr; ++rr) {
                         job_out[u][rr] = slot.miss_out_idx[u][rr];
                     }
+                    for (uint32_t m = job_mask[u]; m; m &= m - 1) {
+                        const int rr = __builtin_ctz(m);
+                        if (n_out_cnt < QWEN4_MOE_DEV_MAX_SLOTS) {
+                            job_oi_list[n_out_cnt++] = job_out[u][rr];
+                        }
+                    }
                     union_mask   |= job_mask[u];
                 }
+                job_n_out = n_out_cnt;
                 for (uint32_t m = union_mask; m; m &= m - 1) {
                     const int rr = __builtin_ctz(m);
                     lw.qfn[0](slot.act + (size_t) rr * lw.n_embd, q_act[rr], lw.n_embd);
@@ -416,10 +469,11 @@ struct qwen4_moe_dev_cpu_pool {
 
                 dispatch_phase(1);
 
-                for (int u = 0; u < nu; ++u) {
-                    for (uint32_t m = job_mask[u]; m; m &= m - 1) {
-                        const int rr = __builtin_ctz(m);
-                        const int oi = job_out[u][rr];
+                if (job_n_out >= 3 && n_workers > 1) {
+                    dispatch_phase(3);
+                } else {
+                    for (int idx = 0; idx < job_n_out; ++idx) {
+                        const int oi = job_oi_list[idx];
                         lw.qfn[2](hidden[oi], q_hid[oi], lw.n_ff);
                     }
                 }

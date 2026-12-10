@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "mmvq.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -372,23 +373,96 @@ static __global__ void unary_gated_op_kernel_f32_vec4_strided(
         op(xv.w) * gv.w);
 }
 
+static __device__ __forceinline__ void qwen4_unary_store_q8_1_from_f4(
+        const float4 r, block_q8_1 * __restrict__ y_base, const int64_t block_idx_q8, const int lane8) {
+    float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+#if defined(GGML_USE_HIP)
+    amax = fmaxf(amax, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(amax));
+    amax = fmaxf(amax, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(amax));
+    amax = fmaxf(amax, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(amax));
+#else
+    amax = warp_reduce_max<8>(amax);
+#endif
+    const float d = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(r.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(r.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
+    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+    sum = warp_reduce_sum<8>(sum);
+    const int32_t packed =
+        ((int32_t) (uint8_t) q0) |
+        (((int32_t) (uint8_t) q1) << 8) |
+        (((int32_t) (uint8_t) q2) << 16) |
+        (((int32_t) (uint8_t) q3) << 24);
+    ((int32_t *) y_base[block_idx_q8].qs)[lane8] = packed;
+    if (lane8 == 0) {
+        y_base[block_idx_q8].ds = make_half2(d, d * sum);
+    }
+}
+
+template <float (*op)(float)>
+static __global__ void unary_gated_op_kernel_f32_vec4_contig_q8_1(
+        const float4 * __restrict__ x, const float4 * __restrict__ g,
+        float4 * __restrict__ dst, block_q8_1 * __restrict__ dst_q8_1, const int64_t k4) {
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    const float4 xv = x[i];
+    const float4 gv = g[i];
+    const float4 r = make_float4(op(xv.x) * gv.x, op(xv.y) * gv.y, op(xv.z) * gv.z, op(xv.w) * gv.w);
+    dst[i] = r;
+    qwen4_unary_store_q8_1_from_f4(r, dst_q8_1, i >> 3, int(i & 7));
+}
+
+template <float (*op)(float)>
+static __global__ void unary_gated_op_kernel_f32_vec4_strided_q8_1(
+        const float4 * __restrict__ x, const float4 * __restrict__ g,
+        float4 * __restrict__ dst, block_q8_1 * __restrict__ dst_q8_1,
+        const uint32_t k4, const uint3 n4_fd, const uint32_t o0_4, const uint32_t o1_4) {
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    const uint2 rc = fast_div_modulo(i, n4_fd);
+    const size_t j0 = size_t(rc.x) * o0_4 + rc.y;
+    const size_t j1 = (o0_4 == o1_4) ? j0 : (size_t(rc.x) * o1_4 + rc.y);
+    const float4 xv = x[j0];
+    const float4 gv = g[j1];
+    const float4 r = make_float4(op(xv.x) * gv.x, op(xv.y) * gv.y, op(xv.z) * gv.z, op(xv.w) * gv.w);
+    dst[i] = r;
+    qwen4_unary_store_q8_1_from_f4(r, dst_q8_1, i >> 3, int(i & 7));
+}
+
 template <float (*op)(float), typename T>
-static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream, block_q8_1 * dst_q8_1 = nullptr) {
     if constexpr (std::is_same<T, float>::value) {
         if (k > 0 && (k & 3) == 0 && (n & 3) == 0 && (o0 & 3) == 0 && (o1 & 3) == 0 &&
                 (uintptr_t(x) & 15) == 0 && (uintptr_t(g) & 15) == 0 && (uintptr_t(dst) & 15) == 0) {
             const int64_t k4 = k >> 2;
             const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
             if (o0 == n && o1 == n) {
-                unary_gated_op_kernel_f32_vec4_contig<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
-                    (const float4 *) x, (const float4 *) g, (float4 *) dst, k4);
+                if (dst_q8_1 && (k4 & 7) == 0) {
+                    unary_gated_op_kernel_f32_vec4_contig_q8_1<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                        (const float4 *) x, (const float4 *) g, (float4 *) dst, dst_q8_1, k4);
+                } else {
+                    unary_gated_op_kernel_f32_vec4_contig<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                        (const float4 *) x, (const float4 *) g, (float4 *) dst, k4);
+                }
                 return;
             }
             if (k4 <= INT32_MAX && (n >> 2) > 0 && (n >> 2) <= INT32_MAX) {
                 const uint3 n4_fd = init_fastdiv_values(uint32_t(n >> 2));
-                unary_gated_op_kernel_f32_vec4_strided<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
-                    (const float4 *) x, (const float4 *) g, (float4 *) dst,
-                    uint32_t(k4), n4_fd, uint32_t(o0 >> 2), uint32_t(o1 >> 2));
+                if (dst_q8_1 && (k4 & 7) == 0) {
+                    unary_gated_op_kernel_f32_vec4_strided_q8_1<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                        (const float4 *) x, (const float4 *) g, (float4 *) dst, dst_q8_1,
+                        uint32_t(k4), n4_fd, uint32_t(o0 >> 2), uint32_t(o1 >> 2));
+                } else {
+                    unary_gated_op_kernel_f32_vec4_strided<op><<<(dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                        (const float4 *) x, (const float4 *) g, (float4 *) dst,
+                        uint32_t(k4), n4_fd, uint32_t(o0 >> 2), uint32_t(o1 >> 2));
+                }
                 return;
             }
         }
@@ -811,9 +885,13 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
+        block_q8_1 * q8_ptr = nullptr;
+        if (k <= 32768 && (k % MATRIX_ROW_PADDING) == 0 && ggml_is_contiguous(mul_node)) {
+            q8_ptr = (block_q8_1 *) qwen4_q8_1_cache_prealloc_contig(ctx, mul_node, stream);
+        }
         unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+                             unary_stride / sizeof(float), other_stride / sizeof(float), stream, q8_ptr);
     }
 }
 
