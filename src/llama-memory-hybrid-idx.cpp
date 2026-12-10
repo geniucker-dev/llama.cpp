@@ -560,7 +560,7 @@ bool llama_memory_hybrid_idx_context::next() {
 bool llama_memory_hybrid_idx_context::apply() {
     bool res = llama_memory_hybrid_context::apply();
 
-    if (ctx_idx) {
+    if (res && ctx_idx) {
         res = res & ctx_idx->apply();
     }
 

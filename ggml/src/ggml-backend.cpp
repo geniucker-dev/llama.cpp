@@ -3163,7 +3163,12 @@ static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_back
         return NULL;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
+    try {
+        return ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
+    } catch (...) {
+        ggml_aligned_free(data, size);
+        throw;
+    }
 }
 
 static size_t ggml_backend_cpu_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {

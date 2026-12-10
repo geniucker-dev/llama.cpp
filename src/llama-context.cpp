@@ -624,6 +624,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // Discard any pending dev-route feedback without scheduling swaps before draining the scheduler.
+    if (moe_cache) {
+        qwen4_moe_dev_abort_step(moe_cache.get());
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
     if (qwen4_overlap_requested() || qwen4_full_bank_requested()) {
@@ -1915,7 +1919,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (moe_cache) {
         qwen4_moe_dev_pre_step(moe_cache.get(), ubatch.n_tokens, ubatch.n_seqs_unq >= 2, res->has_moe_dev_route);
     }
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_status status = GGML_STATUS_FAILED;
+    try {
+        status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    } catch (...) {
+        if (moe_cache) {
+            qwen4_moe_dev_abort_step(moe_cache.get());
+        }
+        throw;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         if (moe_cache) {
             qwen4_moe_dev_abort_step(moe_cache.get());

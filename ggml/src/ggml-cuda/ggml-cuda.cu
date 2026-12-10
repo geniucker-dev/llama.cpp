@@ -1941,7 +1941,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }
 
-    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    ggml_backend_buffer_t buffer = nullptr;
+    try {
+        buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    } catch (...) {
+        CUDA_CHECK(cudaFreeHost(ptr));
+        throw;
+    }
+    if (buffer == nullptr) {
+        CUDA_CHECK(cudaFreeHost(ptr));
+        return nullptr;
+    }
     buffer->buft = buft;
     buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
 

@@ -2,15 +2,20 @@
 #include "moe-dev-route-abi.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <dlfcn.h>
+#include <fstream>
 #include <mutex>
 #include <pthread.h>
 #include <sched.h>
+#include <string>
 #include <thread>
+#include <unordered_set>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -262,10 +267,102 @@ struct qwen4_dev_layer_weights {
     size_t          nb1[3]  = {};
     size_t          nb2[3]  = {};
     ggml_type       type[3] = {};
+    bool            fast_q8k[3] = {};
     ggml_vec_dot_t  vdot[3] = {};
     ggml_from_float_t qfn[3] = {};
     size_t          qrow_bytes[3] = {};
 };
+
+struct qwen4_cpu_set_guard {
+    cpu_set_t * ptr = nullptr;
+    size_t      sz  = 0;
+
+    explicit qwen4_cpu_set_guard(int n_bits) noexcept : ptr(CPU_ALLOC(n_bits)), sz(CPU_ALLOC_SIZE(n_bits)) {}
+    ~qwen4_cpu_set_guard() {
+        if (ptr) {
+            CPU_FREE(ptr);
+        }
+    }
+    qwen4_cpu_set_guard(const qwen4_cpu_set_guard &) = delete;
+    qwen4_cpu_set_guard & operator=(const qwen4_cpu_set_guard &) = delete;
+};
+
+static std::vector<int> qwen4_get_affinity_cpus() {
+    std::vector<int> cpus;
+    for (int n_bits = 1024; n_bits <= 65536; n_bits *= 2) {
+        qwen4_cpu_set_guard set(n_bits);
+        if (!set.ptr) {
+            break;
+        }
+        CPU_ZERO_S(set.sz, set.ptr);
+        if (sched_getaffinity(0, set.sz, set.ptr) == 0) {
+            cpus.reserve((size_t) CPU_COUNT_S(set.sz, set.ptr));
+            for (int c = 0; c < n_bits; ++c) {
+                if (CPU_ISSET_S(c, set.sz, set.ptr)) {
+                    cpus.push_back(c);
+                }
+            }
+            return cpus;
+        }
+        if (errno != EINVAL) {
+            break;
+        }
+    }
+    return cpus;
+}
+
+static std::unordered_set<int> qwen4_parse_cpu_list(const char * path) {
+    std::unordered_set<int> res;
+    std::ifstream f(path);
+    std::string line;
+    if (!f || !std::getline(f, line)) {
+        return res;
+    }
+    size_t pos = 0;
+    while (pos < line.size()) {
+        while (pos < line.size() && (line[pos] == ',' || line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n' || line[pos] == '\r')) {
+            ++pos;
+        }
+        if (pos >= line.size()) {
+            break;
+        }
+        char * end1 = nullptr;
+        const long a = std::strtol(line.c_str() + pos, &end1, 10);
+        if (end1 == line.c_str() + pos || a < 0 || a > 65535) {
+            break;
+        }
+        pos = (size_t) (end1 - line.c_str());
+        long b = a;
+        if (pos < line.size() && line[pos] == '-') {
+            ++pos;
+            char * end2 = nullptr;
+            b = std::strtol(line.c_str() + pos, &end2, 10);
+            if (end2 == line.c_str() + pos || b < a || b > 65535) {
+                break;
+            }
+            pos = (size_t) (end2 - line.c_str());
+        }
+        for (long c = a; c <= b; ++c) {
+            res.insert((int) c);
+        }
+    }
+    return res;
+}
+
+static int qwen4_thread_sibling_rep(int cpu) {
+    const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list";
+    const auto sibs = qwen4_parse_cpu_list(path.c_str());
+    if (sibs.empty()) {
+        return cpu;
+    }
+    int rep = cpu;
+    for (int s : sibs) {
+        if (s < rep) {
+            rep = s;
+        }
+    }
+    return rep;
+}
 
 struct qwen4_moe_dev_cpu_pool {
     using traits_cpu_fn_t = const ggml_type_traits_cpu * (*)(enum ggml_type);
@@ -278,7 +375,8 @@ struct qwen4_moe_dev_cpu_pool {
     qwen4_moe_dev_shared * shared = nullptr;
     int n_layers = 0;
     int n_workers = 13;
-    bool use_hybrid_chunks = false;
+    int worker_cpu[MAX_WORKERS] = {};
+    std::unordered_set<int> pcore_set;
     bool has_avx2 = false;
     bool has_avxvnni = false;
     qwen4_dev_layer_weights layers[QWEN4_MOE_DEV_MAX_LAYERS];
@@ -371,16 +469,61 @@ struct qwen4_moe_dev_cpu_pool {
         if (hw > 0 && req_threads > hw) {
             req_threads = hw;
         }
-        cpu_set_t avail;
-        CPU_ZERO(&avail);
-        if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
-            const int n_avail = CPU_COUNT(&avail);
-            if (n_avail > 0 && req_threads > n_avail) {
-                req_threads = n_avail;
-            }
-            use_hybrid_chunks = (n_avail >= 16);
+        for (int w = 0; w < MAX_WORKERS; ++w) {
+            worker_cpu[w] = -1;
         }
-        n_workers = req_threads;
+        pcore_set.clear();
+        const std::vector<int> avail_cpus = qwen4_get_affinity_cpus();
+        if (!avail_cpus.empty() && req_threads > (int) avail_cpus.size()) {
+            req_threads = (int) avail_cpus.size();
+        }
+        n_workers = std::max(1, std::min(req_threads, MAX_WORKERS));
+
+        pcore_set = qwen4_parse_cpu_list("/sys/devices/cpu_core/cpus");
+        const auto ecore_set = qwen4_parse_cpu_list("/sys/devices/cpu_atom/cpus");
+        if (!avail_cpus.empty()) {
+            std::vector<int> order;
+            order.reserve(avail_cpus.size());
+            if (!pcore_set.empty() && !ecore_set.empty()) {
+                std::vector<int> p_primary;
+                std::vector<int> p_smt;
+                std::vector<int> e_cpus;
+                std::vector<int> other_cpus;
+                std::unordered_set<int> seen_p_rep;
+                int reserve_rep = -1;
+                if (std::find(avail_cpus.begin(), avail_cpus.end(), 0) != avail_cpus.end() && pcore_set.count(0) > 0) {
+                    reserve_rep = qwen4_thread_sibling_rep(0);
+                }
+                std::vector<int> p_reserved;
+                for (int c : avail_cpus) {
+                    if (pcore_set.count(c) > 0) {
+                        const int rep = qwen4_thread_sibling_rep(c);
+                        if (reserve_rep >= 0 && rep == reserve_rep) {
+                            p_reserved.push_back(c);
+                        } else if (seen_p_rep.insert(rep).second) {
+                            p_primary.push_back(c);
+                        } else {
+                            p_smt.push_back(c);
+                        }
+                    } else if (ecore_set.count(c) > 0) {
+                        e_cpus.push_back(c);
+                    } else {
+                        other_cpus.push_back(c);
+                    }
+                }
+                std::reverse(p_reserved.begin(), p_reserved.end());
+                order.insert(order.end(), p_primary.begin(), p_primary.end());
+                order.insert(order.end(), e_cpus.begin(), e_cpus.end());
+                order.insert(order.end(), p_smt.begin(), p_smt.end());
+                order.insert(order.end(), other_cpus.begin(), other_cpus.end());
+                order.insert(order.end(), p_reserved.begin(), p_reserved.end());
+            } else {
+                order = avail_cpus;
+            }
+            for (int w = 0; w < n_workers && (size_t) w < order.size(); ++w) {
+                worker_cpu[w] = order[w];
+            }
+        }
         return true;
     }
 
@@ -389,16 +532,24 @@ struct qwen4_moe_dev_cpu_pool {
             return false;
         }
         const ggml_tensor * ws[3] = { w_gate, w_up, w_down };
+        const int64_t n_embd   = w_gate->ne[0];
+        const int64_t n_ff     = w_gate->ne[1];
+        const int64_t n_expert = w_gate->ne[2];
+        if (n_embd <= 0 || n_embd > QWEN4_MOE_DEV_MAX_EMBD ||
+                n_ff <= 0 || n_ff > MAX_FF ||
+                n_expert <= 0 || n_expert > 256 ||
+                w_gate->ne[3] != 1) {
+            return false;
+        }
+        if (w_up->ne[0] != n_embd || w_up->ne[1] != n_ff || w_up->ne[2] != n_expert || w_up->ne[3] != 1 ||
+                w_down->ne[0] != n_ff || w_down->ne[1] != n_embd || w_down->ne[2] != n_expert || w_down->ne[3] != 1) {
+            return false;
+        }
         qwen4_dev_layer_weights lw{};
-        lw.n_embd   = (int32_t) w_gate->ne[0];
-        lw.n_ff     = (int32_t) w_gate->ne[1];
-        lw.n_expert = (int32_t) w_gate->ne[2];
-        if (lw.n_embd <= 0 || lw.n_embd > QWEN4_MOE_DEV_MAX_EMBD || lw.n_ff <= 0 || lw.n_ff > MAX_FF) {
-            return false;
-        }
-        if (w_up->ne[0] != lw.n_embd || w_up->ne[1] != lw.n_ff || w_down->ne[0] != lw.n_ff || w_down->ne[1] != lw.n_embd) {
-            return false;
-        }
+        lw.n_embd   = (int32_t) n_embd;
+        lw.n_ff     = (int32_t) n_ff;
+        lw.n_expert = (int32_t) n_expert;
+        ggml_type dot_types[3] = { GGML_TYPE_COUNT, GGML_TYPE_COUNT, GGML_TYPE_COUNT };
         for (int p = 0; p < 3; ++p) {
             const auto * ct = get_traits_cpu(ws[p]->type);
             if (!ct || !ct->vec_dot) {
@@ -414,53 +565,74 @@ struct qwen4_moe_dev_cpu_pool {
             if (qbytes > max_q || !ws[p]->data) {
                 return false;
             }
+            dot_types[p]     = ct->vec_dot_type;
             lw.data[p]       = static_cast<const uint8_t *>(ws[p]->data);
             lw.nb1[p]        = ws[p]->nb[1];
             lw.nb2[p]        = ws[p]->nb[2];
             lw.type[p]       = ws[p]->type;
+            lw.fast_q8k[p]   = (ct->vec_dot_type == GGML_TYPE_Q8_K &&
+                                (ws[p]->type == GGML_TYPE_Q4_K || ws[p]->type == GGML_TYPE_Q6_K));
             lw.vdot[p]       = ct->vec_dot;
             lw.qfn[p]        = qt->from_float;
             lw.qrow_bytes[p] = qbytes;
+        }
+        // gate and up share a single quantized input activation buffer q_act[rr] produced via qfn[0]
+        if (dot_types[0] != dot_types[1]) {
+            return false;
         }
         lw.valid = true;
         layers[il] = lw;
         return true;
     }
 
-    void pin_thread(int wid) const {
-        // Respect process cpuset/affinity mask and assign each worker a unique CPU.
-        // On i5-13500 (20 logical CPUs), prefer leaving P-core 0 (0,1) free for the main thread
-        // and placing 13 physical workers on P-cores 1..5 (2,4,6,8,10) + E-cores (12..19).
-        static constexpr int kCoreOrder[20] = { 2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11, 1, 0 };
-        if (wid < 0) {
-            return;
-        }
-        cpu_set_t avail;
-        CPU_ZERO(&avail);
-        if (sched_getaffinity(0, sizeof(avail), &avail) != 0) {
-            return;
-        }
-        std::vector<int> order;
-        order.reserve(CPU_COUNT(&avail));
-        if (CPU_COUNT(&avail) >= 16) {
-            for (int c : kCoreOrder) {
-                if (c < CPU_SETSIZE && CPU_ISSET(c, &avail)) {
-                    order.push_back(c);
-                    CPU_CLR(c, &avail);
+    bool pin_and_classify_thread(int wid) const noexcept {
+        bool pinned = false;
+        int confirmed_cpu = -1;
+        if (wid >= 0 && wid < MAX_WORKERS && worker_cpu[wid] >= 0) {
+            const int cpu = worker_cpu[wid];
+            const int n_bits = std::max(1024, ((cpu / 64) + 1) * 64);
+            qwen4_cpu_set_guard set(n_bits);
+            if (set.ptr) {
+                CPU_ZERO_S(set.sz, set.ptr);
+                CPU_SET_S(cpu, set.sz, set.ptr);
+                if (pthread_setaffinity_np(pthread_self(), set.sz, set.ptr) == 0) {
+                    pinned = true;
+                    confirmed_cpu = cpu;
                 }
             }
         }
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
-            if (CPU_ISSET(c, &avail)) {
-                order.push_back(c);
+        if (pcore_set.empty()) {
+            return false;
+        }
+        if (pinned) {
+            return pcore_set.count(confirmed_cpu) > 0;
+        }
+        // Fallback: if pinning failed or was skipped, classify directly from the thread's effective
+        // affinity mask without heap vector allocations so worker startup never throws.
+        for (int n_bits = 1024; n_bits <= 65536; n_bits *= 2) {
+            qwen4_cpu_set_guard set(n_bits);
+            if (!set.ptr) {
+                return false;
+            }
+            CPU_ZERO_S(set.sz, set.ptr);
+            const int rc = pthread_getaffinity_np(pthread_self(), set.sz, set.ptr);
+            if (rc == 0) {
+                bool any_cpu = false;
+                for (int c = 0; c < n_bits; ++c) {
+                    if (CPU_ISSET_S(c, set.sz, set.ptr)) {
+                        any_cpu = true;
+                        if (pcore_set.count(c) == 0) {
+                            return false;
+                        }
+                    }
+                }
+                return any_cpu;
+            }
+            if (rc != EINVAL) {
+                return false;
             }
         }
-        if ((size_t) wid < order.size()) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(order[wid], &set);
-            (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-        }
+        return false;
     }
 
     void start() {
@@ -533,7 +705,7 @@ struct qwen4_moe_dev_cpu_pool {
     inline void eval_vdot_multi(const qwen4_dev_layer_weights & lw, int p, int n, const uint8_t * w,
                                 const void * const * ys, int k, float * out) const {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (has_avx2 && (n & 255) == 0 && lw.qrow_bytes[p] == (size_t) (n >> 8) * QWEN4_Q8K_BYTES) {
+        if (has_avx2 && lw.fast_q8k[p] && (n & 255) == 0 && lw.qrow_bytes[p] == (size_t) (n >> 8) * QWEN4_Q8K_BYTES) {
             const int nb = n >> 8;
             if (lw.type[p] == GGML_TYPE_Q4_K) {
 #if QWEN4_HAVE_AVXVNNI_INTRIN
@@ -585,10 +757,9 @@ struct qwen4_moe_dev_cpu_pool {
         }
     }
 
-    void run_slice(int wid) {
+    void run_slice(bool is_pcore) {
         const auto & lw = layers[job_il];
         const int nu = job_n_unique;
-        const bool is_pcore = use_hybrid_chunks && (wid < 5);
         if (job_phase == 1) {
             const int total = nu * job_n_ff;
             const int n_embd = job_n_embd;
@@ -724,22 +895,22 @@ struct qwen4_moe_dev_cpu_pool {
     }
 
     void helper_loop(int wid) {
-        pin_thread(wid);
+        const bool is_pcore = pin_and_classify_thread(wid);
         uint64_t seen = 0;
         while (!stop.load(std::memory_order_acquire)) {
             const uint64_t g = job_gen.load(std::memory_order_acquire);
             if (g != seen) {
                 seen = g;
-                run_slice(wid);
+                run_slice(is_pcore);
                 phase_done.fetch_add(1, std::memory_order_acq_rel);
                 continue;
             }
             if (!active.load(std::memory_order_acquire) && !in_flight.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [this, seen]() {
-                    return job_gen.load(std::memory_order_acquire) != seen ||
-                           active.load(std::memory_order_acquire) ||
-                           in_flight.load(std::memory_order_acquire) ||
+                    return job_gen.load(std::memory_order_seq_cst) != seen ||
+                           active.load(std::memory_order_seq_cst) ||
+                           in_flight.load(std::memory_order_seq_cst) ||
                            stop.load(std::memory_order_acquire);
                 });
                 continue;
@@ -748,22 +919,29 @@ struct qwen4_moe_dev_cpu_pool {
         }
     }
 
-    void dispatch_phase(int phase) {
+    void dispatch_phase(int phase, bool is_pcore) {
         job_phase = phase;
         next_item.store(0, std::memory_order_relaxed);
         phase_done.store(0, std::memory_order_relaxed);
-        job_gen.fetch_add(1, std::memory_order_release);
-        run_slice(0);
+        job_gen.fetch_add(1, std::memory_order_seq_cst);
+        if (n_workers > 1 && !active.load(std::memory_order_seq_cst) && !in_flight.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(mu);
+            cv.notify_all();
+        }
+        run_slice(is_pcore);
         if (n_workers > 1) {
             const int need = n_workers - 1;
             while (phase_done.load(std::memory_order_acquire) < need) {
+                if (stop.load(std::memory_order_acquire)) {
+                    return;
+                }
                 qwen4_cpu_pause();
             }
         }
     }
 
     void dispatcher_loop() {
-        pin_thread(0);
+        const bool is_pcore = pin_and_classify_thread(0);
         int cursor = 0;
         auto last_work = std::chrono::steady_clock::now();
         uint32_t idle_spins = 0;
@@ -819,37 +997,62 @@ struct qwen4_moe_dev_cpu_pool {
             idle_spins = 0;
             auto & slot = shared->layers[found_il];
             const auto & lw = layers[found_il];
-            const int nu = (int) slot.n_unique_miss;
+            const int raw_nu = (int) std::min<uint32_t>((uint32_t) slot.n_unique_miss, (uint32_t) QWEN4_MOE_DEV_MAX_SLOTS);
 
-            if (nu > 0 && lw.valid) {
-                job_il       = found_il;
-                job_n_unique = nu;
-                job_n_embd   = lw.n_embd;
-                job_n_ff     = lw.n_ff;
-
+            if (raw_nu > 0 && lw.valid) {
+                const int nr = (int) std::min<uint32_t>((uint32_t) slot.n_rows, (uint32_t) QWEN4_MOE_DEV_MAX_ROWS);
+                const uint32_t row_valid_mask = nr >= 32 ? ~0u : (nr > 0 ? ((1u << nr) - 1u) : 0u);
+                int nu = 0;
                 uint32_t union_mask = 0;
-                const int nr = std::min((int) slot.n_rows, QWEN4_MOE_DEV_MAX_ROWS);
-                for (int u = 0; u < nu; ++u) {
-                    job_exp[u]    = slot.miss_expert[u];
-                    job_mask[u]   = slot.miss_row_mask[u];
-                    exp_rem[u].store(lw.n_ff, std::memory_order_relaxed);
-                    for (int rr = 0; rr < nr; ++rr) {
-                        job_out[u][rr] = slot.miss_out_idx[u][rr];
+                for (int u = 0; u < raw_nu; ++u) {
+                    const int32_t exp = slot.miss_expert[u];
+                    const uint32_t raw_mask = slot.miss_row_mask[u] & row_valid_mask;
+                    if (exp < 0 || exp >= lw.n_expert || raw_mask == 0) {
+                        continue;
                     }
-                    union_mask   |= job_mask[u];
+                    uint32_t valid_mask = 0;
+                    for (uint32_t m = raw_mask; m; m &= m - 1) {
+                        const int rr = __builtin_ctz(m);
+                        const int32_t oi = slot.miss_out_idx[u][rr];
+                        if (oi >= 0 && oi < QWEN4_MOE_DEV_MAX_SLOTS) {
+                            job_out[nu][rr] = oi;
+                            valid_mask |= (1u << rr);
+                        }
+                    }
+                    if (valid_mask == 0) {
+                        continue;
+                    }
+                    job_exp[nu]  = exp;
+                    job_mask[nu] = valid_mask;
+                    exp_rem[nu].store(lw.n_ff, std::memory_order_relaxed);
+                    union_mask  |= valid_mask;
+                    ++nu;
                 }
-                alignas(64) float act_tmp[QWEN4_MOE_DEV_MAX_EMBD];
-                for (uint32_t m = union_mask; m; m &= m - 1) {
-                    const int rr = __builtin_ctz(m);
-                    std::memcpy(act_tmp, slot.act + (size_t) rr * lw.n_embd, (size_t) lw.n_embd * sizeof(float));
-                    lw.qfn[0](act_tmp, q_act[rr], lw.n_embd);
+                if (nu > 0) {
+                    job_il       = found_il;
+                    job_n_unique = nu;
+                    job_n_embd   = lw.n_embd;
+                    job_n_ff     = lw.n_ff;
+
+                    alignas(64) float act_tmp[QWEN4_MOE_DEV_MAX_EMBD];
+                    for (uint32_t m = union_mask; m; m &= m - 1) {
+                        const int rr = __builtin_ctz(m);
+                        std::memcpy(act_tmp, slot.act + (size_t) rr * lw.n_embd, (size_t) lw.n_embd * sizeof(float));
+                        lw.qfn[0](act_tmp, q_act[rr], lw.n_embd);
+                    }
+
+                    dispatch_phase(1, is_pcore);
+                    if (stop.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    dispatch_phase(2, is_pcore);
+                    if (stop.load(std::memory_order_acquire)) {
+                        break;
+                    }
+
+                    stat_jobs.fetch_add(1, std::memory_order_relaxed);
+                    stat_unique_experts.fetch_add((uint64_t) nu, std::memory_order_relaxed);
                 }
-
-                dispatch_phase(1);
-                dispatch_phase(2);
-
-                stat_jobs.fetch_add(1, std::memory_order_relaxed);
-                stat_unique_experts.fetch_add((uint64_t) nu, std::memory_order_relaxed);
             }
 
             __atomic_store_n(&slot.done_seq, found_seq, __ATOMIC_RELEASE);

@@ -251,9 +251,13 @@ struct moe_cache_lru {
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, bool hot_admission = false) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, bool hot_admission = false,
+            std::vector<int32_t> * evicted_layers = nullptr) {
         fills.clear();
         cpu.clear();
+        if (evicted_layers != nullptr) {
+            evicted_layers->clear();
+        }
         n_hit = 0;
 
         if (++seen_gen == 0) {
@@ -261,6 +265,7 @@ struct moe_cache_lru {
             seen_gen = 1;
         }
         uniq.clear();
+        uniq.reserve(n_ids);
         for (size_t i = 0; i < n_ids; ++i) {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
@@ -271,11 +276,19 @@ struct moe_cache_lru {
         if (uniq.size() > (size_t) n_slots) {
             return false;
         }
+        // Pre-reserve all temporary and output buffers before mutating CRF / LRU / slot_map state.
+        misses.clear();
+        misses.reserve(uniq.size());
+        token_zero.reserve((size_t) n_tokens);
+        cpu.reserve(uniq.size());
+        fills.reserve(uniq.size());
+        if (evicted_layers != nullptr) {
+            evicted_layers->reserve(uniq.size());
+        }
 
         int32_t * slots = slot_map[il];
 
         // update the CRF of all selected experts and promote hits before choosing victims for misses
-        misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
             use(il, key);
@@ -332,6 +345,7 @@ struct moe_cache_lru {
             });
             GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
             token_zero.assign(n_tokens, 0);
+            cpu.reserve(n_c);
             size_t n_keep = n_c;
             for (size_t i = 0; i < n_keep; ) {
                 const int32_t e = misses[i];
@@ -368,10 +382,19 @@ struct moe_cache_lru {
         // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
+        fills.reserve(misses.size());
+        if (evicted_layers != nullptr) {
+            evicted_layers->reserve(misses.size());
+        }
         for (int32_t e : misses) {
             const int32_t s = admission_slot >= 0 ? admission_slot : victim(il);
             if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                const int32_t ev_il = key_layer(key_of[s]);
+                slot_map[ev_il][key_expert(key_of[s])] = empty;
+                if (evicted_layers != nullptr && ev_il != il &&
+                        std::find(evicted_layers->begin(), evicted_layers->end(), ev_il) == evicted_layers->end()) {
+                    evicted_layers->push_back(ev_il);
+                }
             } else {
                 n_filled++;
             }
@@ -749,32 +772,48 @@ struct moe_cache_reader {
         }
         stage & st = it->second;
 
-        // the workers are idle between uploads
-        pieces.clear();
-        for (const range & r : ranges) {
-            const file * f = find(r.src, r.size);
-            if (f == nullptr) {
-                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
-                continue;
+        // the workers are idle between uploads; prepare pieces/state before dispatching any work
+        // so an allocation failure cleanly falls back to mmap uploads without leaving partial state.
+        bool direct_ready = true;
+        try {
+            pieces.clear();
+            for (const range & r : ranges) {
+                const file * f = find(r.src, r.size);
+                if (f == nullptr) {
+                    continue;
+                }
+                for (size_t done = 0; done < r.size; ) {
+                    const size_t offs   = (r.src - f->addr) + done;
+                    const size_t skew   = offs & (f->align - 1);
+                    const size_t n      = std::min(r.size - done, slot_size - skew);
+                    const size_t n_read = GGML_PAD(skew + n, f->align);
+                    const size_t start  = offs - skew;
+                    pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                    done += n;
+                }
             }
-            for (size_t done = 0; done < r.size; ) {
-                const size_t offs   = (r.src - f->addr) + done;
-                const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
-                const size_t n_read = GGML_PAD(skew + n, f->align);
-                const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-                done += n;
-            }
-        }
-        {
             std::lock_guard<std::mutex> lock(mutex);
             state.assign(pieces.size(), 0);
             n_ready = 0;
             n_taken = 0;
+        } catch (const std::bad_alloc &) {
+            pieces.clear();
+            direct_ready = false;
+        }
+        if (!direct_ready) {
+            for (const range & r : ranges) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+            }
+            return;
+        }
+        for (const range & r : ranges) {
+            if (find(r.src, r.size) == nullptr) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+            }
         }
 
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
+        bool read_failed = false;
         size_t n_disp = 0;
         for (size_t i = 0; i < pieces.size(); ++i) {
             while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
@@ -800,8 +839,8 @@ struct moe_cache_reader {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
-                    LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
+                    read_failed = true;
                 }
             }
             if (p.buf != nullptr && state[i] == 1) {
@@ -818,6 +857,12 @@ struct moe_cache_reader {
         }
 
         st.next = (st.next + n_disp) % st.slots.size();
+        if (read_failed) {
+            try {
+                LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+            } catch (...) {
+            }
+        }
     }
 };
 
@@ -1072,7 +1117,8 @@ struct llama_moe_cache::impl {
     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
     static constexpr int64_t max_in_graph = 8;
 
-    int32_t n_expert_used;
+    int32_t  n_expert_used;
+    uint32_t n_layer_main = 0;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -1100,25 +1146,106 @@ struct llama_moe_cache::impl {
     size_t pinned_fill_q6 = 0;
     size_t pinned_fill_with_cpu = 0;
 
+    struct dev_mapped_mem {
+        qwen4_moe_dev_shared *  host          = nullptr;
+        qwen4_moe_dev_shared *  dev           = nullptr;
+        uint32_t *              d_seqs        = nullptr;
+        uint32_t *              d_last_n_miss = nullptr;
+        size_t                  host_bytes    = 0;
+        size_t                  dev_bytes     = 0;
+        qwen4_moe_dev_free_v1_t free_fn       = nullptr;
+
+        dev_mapped_mem() = default;
+        dev_mapped_mem(const dev_mapped_mem &) = delete;
+        dev_mapped_mem & operator=(const dev_mapped_mem &) = delete;
+
+        void reset() noexcept {
+            if (free_fn && (host || d_seqs || d_last_n_miss)) {
+                free_fn(host, d_seqs, d_last_n_miss);
+            }
+            host          = nullptr;
+            dev           = nullptr;
+            d_seqs        = nullptr;
+            d_last_n_miss = nullptr;
+            host_bytes    = 0;
+            dev_bytes     = 0;
+            free_fn       = nullptr;
+        }
+
+        ~dev_mapped_mem() {
+            reset();
+        }
+    };
+
+    struct dev_staged_layer {
+        int32_t il     = -1;
+        int32_t n_rows = 0;
+        int32_t ids[QWEN4_MOE_DEV_MAX_SLOTS]    = {};
+        uint8_t is_hit[QWEN4_MOE_DEV_MAX_SLOTS] = {};
+    };
+
+    struct dev_swap_cand {
+        float   score;
+        int32_t il;
+        int32_t e;
+    };
+
+    struct dev_swap_vic {
+        float   score;
+        int32_t s;
+    };
+
+    struct dev_planned_swap {
+        size_t  ig;
+        int32_t slot;
+        int32_t old_il;
+        int32_t old_e;
+        int32_t new_il;
+        int32_t new_e;
+        bool    staged;
+        float   cand_score;
+        float   gain_ratio;
+    };
+
+    struct file_closer {
+        void operator()(FILE * f) const noexcept {
+            if (f) {
+                std::fclose(f);
+            }
+        }
+    };
+
+    static constexpr size_t dev_dma_stride           = 2 * 1024 * 1024 + 4096;
+    static constexpr size_t dev_dma_map_stride       = 256 * sizeof(int32_t);
+    static constexpr size_t dev_dma_map_bytes        = (size_t) QWEN4_MOE_DEV_MAX_LAYERS * dev_dma_map_stride;
+    static constexpr size_t dev_dma_slots_initial    = 8;
+    static constexpr size_t dev_dma_slots_concurrent = 64;
+
     bool     hot_admission = false;
     bool     dev_route_enabled = false;
-    qwen4_moe_dev_shared * dev_shared_host = nullptr;
-    qwen4_moe_dev_shared * dev_shared_dev  = nullptr;
-    uint32_t *             dev_d_seqs      = nullptr;
-    uint32_t *             dev_d_last_n_miss = nullptr;
-    qwen4_moe_dev_free_v1_t dev_free_fn    = nullptr;
+    // Declared before dev_cpu_pool so worker threads always join before mapped host memory is freed.
+    dev_mapped_mem          dev_mem;
     qwen4_moe_dev_cpu_pool  dev_cpu_pool;
     uint32_t dev_last_route_seq[QWEN4_MOE_DEV_MAX_LAYERS] = {};
     std::vector<std::vector<float>> dev_score; // [n_layer][n_expert]
     std::vector<std::vector<uint8_t>> dev_recent_miss; // [n_layer][n_expert]
+    std::vector<dev_staged_layer> dev_staged;
+    std::vector<uint8_t> dev_dirty;
+    std::vector<int32_t> evicted_layers;
+    // Pre-reserved swap scratch buffers so dev_post_sync() never allocates after warm fills.
+    std::vector<dev_swap_cand>    dev_swap_cands;
+    std::vector<dev_swap_cand>    dev_swap_deferred;
+    std::vector<dev_swap_vic>     dev_swap_vics;
+    std::vector<dev_planned_swap> dev_swap_planned;
+    std::vector<size_t>           dev_full_groups;
     ggml_backend_buffer_ptr dev_dma_buf;
-    size_t   dev_dma_slots = 64;
+    size_t   dev_dma_slots = 0;
+    bool     dev_dma_expand_attempted = false;
     size_t   dev_step_count = 0;
     size_t   dev_win_hits = 0;
     size_t   dev_win_misses = 0;
     bool     dev_step_multi_seq = false;
-    bool     dev_step_had_route = false;
-    bool     dev_win_multi_seq = false;
+    bool     dev_c1_swap_deferred = false;
     size_t   dev_last_swap_step = 0;
     size_t   dev_stat_hits = 0;
     size_t   dev_stat_misses = 0;
@@ -1132,7 +1259,7 @@ struct llama_moe_cache::impl {
     int      dev_swap_adaptive_cap = 64;
     bool     dev_logged_active = false;
     bool     dev_step_pending = false;
-    bool     dev_async_dma_pending = false;
+    bool     dev_compute_dma_pending = false;
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
@@ -1142,7 +1269,7 @@ struct llama_moe_cache::impl {
     moe_cache_pins pins;
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
-    FILE * trace = nullptr;
+    std::unique_ptr<FILE, file_closer> trace;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1153,7 +1280,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            n_expert_used(model.hparams.n_expert_used_max()), n_layer_main(model.hparams.n_layer()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1298,8 +1425,8 @@ struct llama_moe_cache::impl {
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
+            trace.reset(fopen(path, "wb"));
+            if (!trace) {
                 throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
             }
             write_trace_header(split_sum);
@@ -1484,62 +1611,104 @@ struct llama_moe_cache::impl {
                 ggml_backend_reg_t gpu_reg = ggml_backend_dev_backend_reg(gpu_dev);
                 auto alloc_fn = reinterpret_cast<qwen4_moe_dev_alloc_v1_t>(
                     ggml_backend_reg_get_proc_address(gpu_reg, "qwen4_moe_dev_alloc_v1"));
-                dev_free_fn = reinterpret_cast<qwen4_moe_dev_free_v1_t>(
+                auto free_fn = reinterpret_cast<qwen4_moe_dev_free_v1_t>(
                     ggml_backend_reg_get_proc_address(gpu_reg, "qwen4_moe_dev_free_v1"));
                 void * h_ptr = nullptr;
                 void * d_ptr = nullptr;
-                if (!alloc_fn || !dev_free_fn ||
+                uint32_t * d_seqs = nullptr;
+                uint32_t * d_last_n_miss = nullptr;
+                if (!alloc_fn || !free_fn ||
                         alloc_fn(0, sizeof(qwen4_moe_dev_shared), &h_ptr, &d_ptr,
-                                 (int) model.layers.size(), &dev_d_seqs, &dev_d_last_n_miss) != 0) {
+                                 (int) model.layers.size(), &d_seqs, &d_last_n_miss) != 0) {
                     LLAMA_LOG_WARN("qwen4 dev-route: HIP mapped allocation unavailable, falling back to stock MoE cache\n");
                     dev_route_enabled = false;
-                    dev_free_fn = nullptr;
                 } else {
-                    dev_shared_host = static_cast<qwen4_moe_dev_shared *>(h_ptr);
-                    dev_shared_dev  = static_cast<qwen4_moe_dev_shared *>(d_ptr);
-                    if (!dev_cpu_pool.init(dev_shared_host, (int) model.layers.size())) {
+                    dev_mem.host          = static_cast<qwen4_moe_dev_shared *>(h_ptr);
+                    dev_mem.dev           = static_cast<qwen4_moe_dev_shared *>(d_ptr);
+                    dev_mem.d_seqs        = d_seqs;
+                    dev_mem.d_last_n_miss = d_last_n_miss;
+                    dev_mem.host_bytes    = sizeof(qwen4_moe_dev_shared);
+                    dev_mem.dev_bytes     = model.layers.size() * 2 * sizeof(uint32_t);
+                    dev_mem.free_fn       = free_fn;
+                    if (!dev_cpu_pool.init(dev_mem.host, (int) model.layers.size())) {
                         LLAMA_LOG_WARN("qwen4 dev-route: CPU traits unavailable, disabling dev-route\n");
                         dev_route_enabled = false;
+                        dev_mem.reset();
                     } else {
-                        dev_score.assign(model.layers.size(), std::vector<float>(256, 0.0f));
-                        dev_recent_miss.assign(model.layers.size(), std::vector<uint8_t>(256, 0));
+                        dev_score.resize(model.layers.size());
+                        dev_recent_miss.resize(model.layers.size());
+                        dev_dirty.assign(model.layers.size(), 0);
+                        evicted_layers.reserve(model.layers.size());
                         int n_bound = 0;
                         for (group & g : groups) {
+                            const bool group_has_scales = g.n_scalar > 0 ||
+                                std::any_of(g.scale_rows.begin(), g.scale_rows.end(),
+                                            [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; });
                             for (int32_t il : g.layers) {
                                 layer & l = layers[il];
                                 if (l.d_slot_map) {
                                     ggml_backend_tensor_set(l.d_slot_map, l.slot_map->data, 0, ggml_nbytes(l.d_slot_map));
                                 }
-                                if (l.experts.size() == 3 &&
+                                if (g.lru.n_expert > 0) {
+                                    dev_score[il].assign((size_t) g.lru.n_expert, 0.0f);
+                                    dev_recent_miss[il].assign((size_t) g.lru.n_expert, 0);
+                                }
+                                if (!group_has_scales && l.d_slot_map != nullptr &&
+                                        g.lru.n_expert > 0 && g.lru.n_expert <= 256 &&
+                                        l.experts.size() == 3 &&
                                         l.experts[0] == model.layers[il].ffn_gate_exps &&
                                         l.experts[1] == model.layers[il].ffn_up_exps &&
                                         l.experts[2] == model.layers[il].ffn_down_exps &&
+                                        l.experts[0]->ne[2] == g.lru.n_expert &&
                                         dev_cpu_pool.bind_layer(il, l.experts[0], l.experts[1], l.experts[2])) {
                                     l.dev_bound = true;
-                                    l.dev_desc.d_seq         = dev_d_seqs + il;
-                                    l.dev_desc.d_last_n_miss = dev_d_last_n_miss + il;
-                                    l.dev_desc.d_shared      = dev_shared_dev;
+                                    l.dev_desc.d_seq         = dev_mem.d_seqs + il;
+                                    l.dev_desc.d_last_n_miss = dev_mem.d_last_n_miss + il;
+                                    l.dev_desc.d_shared      = dev_mem.dev;
                                     l.dev_desc.layer_idx     = il;
                                     l.dev_desc.n_slots       = g.n_slots;
                                     l.dev_desc.n_zero        = n_zero;
-                                    l.dev_desc.n_expert      = (int32_t) g.ref[0]->ne[2];
+                                    l.dev_desc.n_expert      = g.lru.n_expert;
                                     ++n_bound;
                                 }
                             }
                         }
-                        // Allocate pinned staging buffer for fast between-round DMA fills/swaps
-                        const auto host_buft = ggml_backend_dev_host_buffer_type(gpu_dev);
-                        if (host_buft && std::strcmp(ggml_backend_buft_name(host_buft), "ROCm_Host") == 0) {
-                            const size_t stride = 2 * 1024 * 1024 + 4096;
-                            dev_dma_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, dev_dma_slots * stride));
+                        if (n_bound == 0) {
+                            dev_route_enabled = false;
+                            dev_mem.reset();
+                        } else {
+                            dev_staged.reserve((size_t) n_bound);
+                            size_t max_group_cands = 0;
+                            size_t total_cands     = 0;
+                            size_t max_group_slots = 0;
+                            size_t max_planned     = 0;
+                            const size_t max_cap_per_group = (size_t) std::max(dev_swap_cap, dev_swap_adaptive_cap);
+                            for (const group & g : groups) {
+                                const size_t gc = g.layers.size() * (size_t) std::max<int32_t>(0, g.lru.n_expert);
+                                max_group_cands = std::max(max_group_cands, gc);
+                                total_cands    += gc;
+                                max_group_slots = std::max(max_group_slots, (size_t) std::max<int32_t>(0, g.n_slots));
+                                max_planned    += std::min<size_t>((size_t) std::max<int32_t>(0, g.n_slots), max_cap_per_group);
+                            }
+                            dev_swap_cands.reserve(max_group_cands);
+                            dev_swap_deferred.reserve(total_cands);
+                            dev_swap_vics.reserve(max_group_slots);
+                            dev_swap_planned.reserve(max_planned);
+                            dev_full_groups.reserve(groups.size());
+                            // Allocate initial 8-slot pinned staging buffer (16 MiB) only if at least one bound layer fits
+                            // in dev_dma_stride; expanded to 64 slots lazily on concurrent elevated swaps.
+                            const bool any_stageable = std::any_of(layers.begin(), layers.end(),
+                                [](const layer & l) { return l.dev_bound && dev_layer_uses_dma_staging(l); });
+                            dev_dma_buf = any_stageable ? dev_alloc_dma_buf(gpu_dev, dev_dma_slots_initial) : nullptr;
+                            dev_dma_slots = dev_dma_buf ? dev_dma_slots_initial : 0;
+                            // Optional startup profile prefill (Strata STRP v1 or raw (u16 layer, u16 expert) pairs)
+                            if (const char * prof_path = std::getenv("MI50_QWEN4_MOE_PROFILE"); prof_path && *prof_path) {
+                                prefill_from_profile(prof_path);
+                            }
+                            dev_cpu_pool.start();
+                            LLAMA_LOG_INFO("qwen4 dev-route initialized: bound_layers=%d cpu_workers=%d swap_period=%d swap_cap=%d\n",
+                                           n_bound, dev_cpu_pool.n_workers, dev_swap_period, dev_swap_cap);
                         }
-                        // Optional startup profile prefill (Strata STRP v1 or raw (u16 layer, u16 expert) pairs)
-                        if (const char * prof_path = std::getenv("MI50_QWEN4_MOE_PROFILE"); prof_path && *prof_path) {
-                            prefill_from_profile(prof_path);
-                        }
-                        dev_cpu_pool.start();
-                        LLAMA_LOG_INFO("qwen4 dev-route initialized: bound_layers=%d cpu_workers=%d swap_period=%d swap_cap=%d\n",
-                                       n_bound, dev_cpu_pool.n_workers, dev_swap_period, dev_swap_cap);
                     }
                 }
             }
@@ -1690,10 +1859,11 @@ struct llama_moe_cache::impl {
     //            u32 n_tensors, the bytes of one expert of each tensor (u64)
     // then one record per slot lookup: i32 layer, experts per token, n_ids, the ids (i32)
     void write_trace_header(double split_sum) {
-        auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace); };
-        auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace); };
-        auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace); };
-        fwrite("MCT1", 1, 4, trace);
+        FILE * f = trace.get();
+        auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, f); };
+        auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, f); };
+        auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, f); };
+        fwrite("MCT1", 1, 4, f);
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -1718,34 +1888,27 @@ struct llama_moe_cache::impl {
     }
 
     void write_trace(int32_t il, int32_t n_used) {
+        FILE * f = trace.get();
         const int32_t rec[3] = { il, n_used, (int32_t) ids.size() };
-        fwrite(rec, sizeof(int32_t), 3, trace);
-        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+        fwrite(rec, sizeof(int32_t), 3, f);
+        fwrite(ids.data(), sizeof(int32_t), ids.size(), f);
     }
 
     ~impl() {
-        if (dev_step_pending || dev_async_dma_pending) {
+        if (dev_step_pending || dev_compute_dma_pending) {
             dev_drain_gpu_and_cpu();
         }
         for (group & g : groups) {
             download(g);
         }
         dev_cpu_pool.shutdown();
-        if (dev_free_fn) {
-            dev_free_fn(dev_shared_host, dev_d_seqs, dev_d_last_n_miss);
-            dev_shared_host = nullptr;
-            dev_shared_dev = nullptr;
-            dev_d_seqs = nullptr;
-            dev_d_last_n_miss = nullptr;
-        }
+        dev_mem.reset();
         log_stats();
         if (reused_prefetched_ids || fallback_prefetched_ids || divergent_prefetched_ids) {
             LLAMA_LOG_INFO("qwen4 expert ID prefetch reused=%zu fallback=%zu divergent=%zu\n",
                     reused_prefetched_ids, fallback_prefetched_ids, divergent_prefetched_ids);
         }
-        if (trace != nullptr) {
-            fclose(trace);
-        }
+        trace.reset();
     }
 
     // the lookup of the selected experts of a layer of group g in the state on the device, which the device updates: I32 [n_ids, 4]
@@ -2029,7 +2192,7 @@ struct llama_moe_cache::impl {
     }
 
     const uint8_t * stage_single_fill(ggml_backend_t backend, const layer & l, const group & g,
-            const ggml_tensor * dst) {
+            const ggml_tensor * dst, bool & log_unavail) {
         if (fills.size() != 1 || l.experts.size() != 3 || g.banks.size() != 3 || g.scale_banks.size() != 3 ||
                 l.slot_map->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_I32 ||
                 ggml_nbytes(l.slot_map) != fill_map_bytes || ggml_nbytes(dst) != fill_map_bytes ||
@@ -2060,18 +2223,22 @@ struct llama_moe_cache::impl {
 
         if (!pinned_fill_attempted) {
             pinned_fill_attempted = true;
-            const auto host_type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
-            if (host_type && std::strcmp(ggml_backend_buft_name(host_type), "ROCm_Host") == 0) {
-                ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(host_type, fill_packet_bytes));
-                // ROCm may return a CPU buffer after a failed pin allocation.
-                if (buffer && ggml_backend_buffer_get_type(buffer.get()) == host_type &&
-                        ggml_backend_buffer_get_size(buffer.get()) >= fill_packet_bytes &&
-                        ggml_backend_buffer_get_base(buffer.get())) {
-                    pinned_fill_packet = std::move(buffer);
+            try {
+                const auto host_type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+                if (host_type && std::strcmp(ggml_backend_buft_name(host_type), "ROCm_Host") == 0) {
+                    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(host_type, fill_packet_bytes));
+                    // ROCm may return a CPU buffer after a failed pin allocation.
+                    if (buffer && ggml_backend_buffer_get_type(buffer.get()) == host_type &&
+                            ggml_backend_buffer_get_size(buffer.get()) >= fill_packet_bytes &&
+                            ggml_backend_buffer_get_base(buffer.get())) {
+                        pinned_fill_packet = std::move(buffer);
+                    }
                 }
+            } catch (const std::bad_alloc &) {
+                pinned_fill_packet.reset();
             }
             if (!pinned_fill_packet) {
-                LLAMA_LOG_WARN("qwen4 pinned MoE fill unavailable, keeping original upload sources\n");
+                log_unavail = true;
             }
         }
         if (!pinned_fill_packet) {
@@ -2100,14 +2267,16 @@ struct llama_moe_cache::impl {
 
         GGML_ASSERT(backend == devices[g.id].backend);
         if (dev_step_pending && backend == devices.front().backend) {
-            // In a mixed small ubatch (both dev-route and copy() layers), settle any earlier dev-route
-            // layers from this ubatch before g.lru.plan() mutates slot_maps, while keeping workers awake
-            // and dev_step_pending/dev_step_multi_seq intact for later dev-route layers in the same graph.
+            // In a mixed small ubatch (both dev-route and copy() layers), drain and snapshot earlier
+            // dev-route layers before g.lru.plan() mutates slot_maps, without committing feedback
+            // until the ubatch completes; keep workers awake for any later dev-route layers.
             dev_drain_gpu_and_cpu();
-            dev_post_sync(/*allow_swaps=*/false, /*keep_active=*/true);
-        } else if (dev_async_dma_pending && backend == devices.front().backend) {
+            dev_capture_routes();
+            dev_step_pending = true;
+            dev_cpu_pool.begin_step();
+        } else if (dev_compute_dma_pending && backend == devices.front().backend) {
             ggml_backend_synchronize(backend);
-            dev_async_dma_pending = false;
+            dev_compute_dma_pending = false;
         }
 
         // no layer of the group is looked up on the device in this graph (see lookup_in_graph), and the host has the state of the cache (see input)
@@ -2188,6 +2357,22 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
 
+        // Pre-reserve all containers touched after g.lru.plan() so no std::bad_alloc can occur once
+        // slot_map / key_of have been mutated.
+        const size_t max_fills = std::min<size_t>(ids.size(), (size_t) std::max<int32_t>(0, g.n_slots));
+        fills.reserve(max_fills);
+        cpu.reserve(max_fills);
+        if (has_cpu) {
+            l.cpu_experts.reserve(max_fills);
+        }
+        if (dev_route_enabled) {
+            evicted_layers.reserve(max_fills);
+        }
+        uploads.clear();
+        if (reader) {
+            uploads.reserve(max_fills * l.experts.size());
+        }
+
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
@@ -2196,16 +2381,11 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, has_cpu && hot_admission)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit,
+                has_cpu && hot_admission, dev_route_enabled ? &evicted_layers : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
-        if (hot_admission && has_cpu && n_tokens == 1 && n_used == 8 && (!fills.empty() || !cpu.empty())) {
-            static const bool logged = [] {
-                LLAMA_LOG_INFO("qwen4 online expert admission active\n");
-                return true;
-            }();
-            GGML_UNUSED(logged);
-        }
+        const bool log_hot_admission = hot_admission && has_cpu && n_tokens == 1 && n_used == 8 && (!fills.empty() || !cpu.empty());
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -2219,7 +2399,8 @@ struct llama_moe_cache::impl {
         }
 
         // The staged ID accessor succeeds only inside the already synchronized ROCm callback.
-        const uint8_t * packet = pinned_fill_enabled && reused ? stage_single_fill(backend, l, g, dst) : nullptr;
+        bool log_pinned_unavail = false;
+        const uint8_t * packet = pinned_fill_enabled && reused ? stage_single_fill(backend, l, g, dst, log_pinned_unavail) : nullptr;
         const uint8_t * staged_expert = packet;
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -2259,6 +2440,10 @@ struct llama_moe_cache::impl {
             }
         }
 
+        struct uploads_cleaner {
+            std::vector<moe_cache_reader::range> & v;
+            ~uploads_cleaner() { v.clear(); }
+        } clear_uploads{ uploads };
         if (!uploads.empty()) {
             reader->upload(backend, uploads);
             uploads.clear();
@@ -2274,50 +2459,96 @@ struct llama_moe_cache::impl {
         // uses its original buffer. The next eligible callback cannot repack until full sync.
         const void * map = packet ? packet + fill_map_offset : l.slot_map->data;
         ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(l.slot_map));
-        if (dev_route_enabled && l.d_slot_map) {
-            ggml_backend_tensor_set_async(backend, l.d_slot_map, map, 0, ggml_nbytes(l.d_slot_map));
-            if (!packet) {
-                dev_async_dma_pending = true;
+        if (dev_route_enabled) {
+            if (l.dev_bound && l.d_slot_map) {
+                ggml_backend_tensor_set_async(backend, l.d_slot_map, map, 0, ggml_nbytes(l.d_slot_map));
+                if (!packet) {
+                    dev_compute_dma_pending = true;
+                }
             }
-            // g.lru.plan() can evict experts belonging to other layers in the same group; enqueue their
-            // updated device slot maps on the same FIFO stream immediately so later dev-route layers in
-            // this ubatch (or subsequent ubatches) never observe stale slot pointers.
-            if (!fills.empty()) {
-                for (int32_t gil : g.layers) {
-                    if (gil != il && gil >= 0 && (size_t) gil < layers.size() && layers[gil].d_slot_map) {
-                        ggml_backend_tensor_set_async(backend, layers[gil].d_slot_map, layers[gil].slot_map->data, 0, ggml_nbytes(layers[gil].d_slot_map));
-                        dev_async_dma_pending = true;
-                    }
+            // g.lru.plan() can evict experts belonging to other layers in the same group; upload only
+            // the actually-evicted dev_bound layers' device slot maps on the same FIFO stream.
+            for (int32_t gil : evicted_layers) {
+                if (gil != il && gil >= 0 && (size_t) gil < layers.size() && layers[gil].dev_bound && layers[gil].d_slot_map) {
+                    ggml_backend_tensor_set_async(backend, layers[gil].d_slot_map, layers[gil].slot_map->data, 0, ggml_nbytes(layers[gil].d_slot_map));
+                    dev_compute_dma_pending = true;
                 }
             }
         }
+        bool log_pinned_active = false;
         if (packet) {
-            if (pinned_fill_q4 + pinned_fill_q6 == 0) {
-                LLAMA_LOG_INFO("qwen4 pinned MoE fill active (ROCm_Host, %zu bytes)\n", fill_packet_bytes);
-            }
+            log_pinned_active = (pinned_fill_q4 + pinned_fill_q6 == 0);
             pinned_fill_q4 += l.experts[2]->type == GGML_TYPE_Q4_K;
             pinned_fill_q6 += l.experts[2]->type == GGML_TYPE_Q6_K;
             pinned_fill_with_cpu += !cpu.empty();
+        }
+        // Emit diagnostic logs only after all weights and slot maps have been enqueued.
+        if (log_hot_admission) {
+            static const bool logged = []() noexcept {
+                try {
+                    LLAMA_LOG_INFO("qwen4 online expert admission active\n");
+                } catch (...) {
+                }
+                return true;
+            }();
+            GGML_UNUSED(logged);
+        }
+        if (log_pinned_unavail) {
+            try {
+                LLAMA_LOG_WARN("qwen4 pinned MoE fill unavailable, keeping original upload sources\n");
+            } catch (...) {
+            }
+        }
+        if (log_pinned_active) {
+            try {
+                LLAMA_LOG_INFO("qwen4 pinned MoE fill active (ROCm_Host, %zu bytes)\n", fill_packet_bytes);
+            } catch (...) {
+            }
         }
 
         return true;
     }
 
 
-    void dev_upload_expert(ggml_backend_t backend, const layer & l, const group & g, int32_t expert, int32_t slot,
-            size_t & dma_cursor) {
-        constexpr size_t dma_stride = 2 * 1024 * 1024 + 4096;
-        uint8_t * stage_base = dev_dma_buf ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_dma_buf.get())) : nullptr;
+    static ggml_backend_buffer_ptr dev_alloc_dma_buf(ggml_backend_dev_t gpu_dev, size_t n_slots) noexcept {
+        const auto host_buft = ggml_backend_dev_host_buffer_type(gpu_dev);
+        if (!host_buft || std::strcmp(ggml_backend_buft_name(host_buft), "ROCm_Host") != 0) {
+            return nullptr;
+        }
+        // Layout: [n_slots expert staging packets] + [pinned d_slot_map staging area for up to QWEN4_MOE_DEV_MAX_LAYERS layers]
+        // so async slot map H2D transfers never fall back to synchronous pageable hipMemcpyAsync on ROCm.
+        const size_t bytes = n_slots * dev_dma_stride + dev_dma_map_bytes;
+        try {
+            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(host_buft, bytes));
+            // ROCm may fall back to an unpinned CPU buffer when host pinning fails; reject non-ROCm_Host buffers.
+            if (!buf || ggml_backend_buffer_get_type(buf.get()) != host_buft ||
+                    ggml_backend_buffer_get_size(buf.get()) < bytes ||
+                    !ggml_backend_buffer_get_base(buf.get())) {
+                return nullptr;
+            }
+            return buf;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    static bool dev_layer_uses_dma_staging(const layer & l) noexcept {
         size_t total_expert_bytes = 0;
         for (const auto * w : l.experts) {
             total_expert_bytes += w->nb[2];
         }
-        if (stage_base && total_expert_bytes <= dma_stride) {
+        return total_expert_bytes <= dev_dma_stride;
+    }
+
+    void dev_upload_expert(ggml_backend_t backend, const layer & l, const group & g, int32_t expert, int32_t slot,
+            size_t & dma_cursor, bool & any_dma) {
+        uint8_t * stage_base = dev_dma_buf ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_dma_buf.get())) : nullptr;
+        if (stage_base && dev_layer_uses_dma_staging(l)) {
             if (dma_cursor >= dev_dma_slots) {
                 ggml_backend_synchronize(backend);
                 dma_cursor = 0;
             }
-            uint8_t * pkt = stage_base + dma_cursor * dma_stride;
+            uint8_t * pkt = stage_base + dma_cursor * dev_dma_stride;
             ++dma_cursor;
             size_t off = 0;
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -2328,6 +2559,7 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set_async(backend, bank, pkt + off, (size_t) slot * nb, nb);
                 off += nb;
                 dev_stat_upload_bytes += nb;
+                any_dma = true;
             }
         } else {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -2336,6 +2568,7 @@ struct llama_moe_cache::impl {
                 const size_t nb = w->nb[2];
                 ggml_backend_tensor_set_async(backend, bank, static_cast<const uint8_t *>(w->data) + (size_t) expert * nb, (size_t) slot * nb, nb);
                 dev_stat_upload_bytes += nb;
+                any_dma = true;
             }
         }
     }
@@ -2348,35 +2581,66 @@ struct llama_moe_cache::impl {
         }
         std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         std::vector<std::pair<int32_t, int32_t>> pairs;
-        if (buf.size() >= 24 && std::memcmp(buf.data(), "STRP", 4) == 0) {
-            uint32_t ver = 0, nl = 0, ne = 0, nent = 0;
-            std::memcpy(&ver, buf.data() + 4, 4);
-            std::memcpy(&nl, buf.data() + 8, 4);
-            std::memcpy(&ne, buf.data() + 12, 4);
-            std::memcpy(&nent, buf.data() + 16, 4);
-            if (buf.size() >= 24 + (size_t) nent * 4) {
-                // Parse u32 entries: either (expert<<16)|layer or packed index
-                pairs.reserve(nent);
-                for (uint32_t i = 0; i < nent; ++i) {
-                    uint32_t v = 0;
-                    std::memcpy(&v, buf.data() + 24 + (size_t) i * 4, 4);
-                    int32_t il = (int32_t) (v & 0xffffu);
-                    int32_t e  = (int32_t) (v >> 16);
-                    if (il < (int32_t) layers.size() && e < 256) {
-                        pairs.emplace_back(il, e);
+        auto read_u16_le = [](const uint8_t * p) -> uint16_t {
+            return (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+        };
+        auto read_u32_le = [](const uint8_t * p) -> uint32_t {
+            return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+        };
+        if (buf.size() >= 4 && std::memcmp(buf.data(), "STRP", 4) == 0) {
+            // Strata STRP v1 header: magic[4], version(u32), n_layers(u32), n_expert(u32), slots(u32), n_ranked(u32),
+            // followed by n_ranked little-endian (u16 layer, u16 expert) pairs.
+            if (buf.size() < 24) {
+                LLAMA_LOG_WARN("qwen4 dev-route: truncated STRP profile %s\n", path);
+                return;
+            }
+            const uint32_t ver      = read_u32_le(buf.data() + 4);
+            const uint32_t nl       = read_u32_le(buf.data() + 8);
+            const uint32_t ne       = read_u32_le(buf.data() + 12);
+            const uint32_t slots    = read_u32_le(buf.data() + 16);
+            const uint32_t n_ranked = read_u32_le(buf.data() + 20);
+            const bool nl_ok = nl > 0 && nl <= layers.size() && (nl == n_layer_main || nl == layers.size());
+            if (ver != 1 || !nl_ok || ne == 0 || ne > 256 ||
+                    n_ranked > slots || (buf.size() - 24) / 4 < (size_t) n_ranked) {
+                LLAMA_LOG_WARN("qwen4 dev-route: invalid or incompatible STRP profile %s (ver=%u nl=%u ne=%u slots=%u n_ranked=%u)\n",
+                               path, ver, nl, ne, slots, n_ranked);
+                return;
+            }
+            bool ne_match = false;
+            for (size_t il = 0; il < (size_t) nl; ++il) {
+                if (layers[il].dev_bound && layers[il].ig >= 0) {
+                    if (groups[layers[il].ig].lru.n_expert != (int32_t) ne) {
+                        LLAMA_LOG_WARN("qwen4 dev-route: STRP profile %s expert count %u mismatches layer %zu (%d)\n",
+                                       path, ne, il, groups[layers[il].ig].lru.n_expert);
+                        return;
                     }
+                    ne_match = true;
                 }
+            }
+            if (!ne_match) {
+                return;
+            }
+            pairs.reserve(n_ranked);
+            for (uint32_t i = 0; i < n_ranked; ++i) {
+                const uint8_t * p = buf.data() + 24 + (size_t) i * 4;
+                const int32_t il = (int32_t) read_u16_le(p);
+                const int32_t e  = (int32_t) read_u16_le(p + 2);
+                if (il < 0 || (uint32_t) il >= nl || e < 0 || e >= (int32_t) ne) {
+                    LLAMA_LOG_WARN("qwen4 dev-route: out-of-range STRP entry %u (%d, %d) in %s\n", i, il, e, path);
+                    return;
+                }
+                pairs.emplace_back(il, e);
             }
         } else if (buf.size() >= 4 && buf.size() % 4 == 0) {
             // Simple raw (u16 layer, u16 expert) list
             const size_t n = buf.size() / 4;
             pairs.reserve(n);
             for (size_t i = 0; i < n; ++i) {
-                uint16_t il = 0, e = 0;
-                std::memcpy(&il, buf.data() + i * 4, 2);
-                std::memcpy(&e, buf.data() + i * 4 + 2, 2);
-                if (il < layers.size() && e < 256) {
-                    pairs.emplace_back(il, e);
+                const uint8_t * p = buf.data() + i * 4;
+                const uint16_t il = read_u16_le(p);
+                const uint16_t e  = read_u16_le(p + 2);
+                if (il < layers.size()) {
+                    pairs.emplace_back((int32_t) il, (int32_t) e);
                 }
             }
         }
@@ -2385,8 +2649,9 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_t backend = devices.front().backend;
         size_t dma_cursor = 0;
+        bool any_dma = false;
         size_t filled = 0;
-        std::vector<uint8_t> dirty(layers.size(), 0);
+        std::fill(dev_dirty.begin(), dev_dirty.end(), 0);
         const float n_p = (float) pairs.size();
         for (size_t idx = 0; idx < pairs.size(); ++idx) {
             const int32_t il = pairs[idx].first;
@@ -2396,6 +2661,10 @@ struct llama_moe_cache::impl {
                 continue;
             }
             group & g = groups[l.ig];
+            const int32_t n_exp = std::min<int32_t>(g.lru.n_expert, (int32_t) dev_score[il].size());
+            if (e < 0 || e >= n_exp) {
+                continue;
+            }
             if (g.lru.n_filled >= g.n_slots) {
                 continue;
             }
@@ -2403,20 +2672,43 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t s = g.lru.n_filled++;
+            const int32_t key = g.lru.make_key(il, e);
             g.lru.slot_map[il][e] = s;
-            g.lru.key_of[s] = g.lru.make_key(il, e);
+            g.lru.key_of[s] = key;
+            g.lru.use(il, key);
+            g.lru.move(s, g.lru.class_of(key));
             dev_score[il][e] = 2.0f * (1.0f - (float) idx / n_p);
-            dev_upload_expert(backend, l, g, e, s, dma_cursor);
-            dirty[il] = 1;
+            dev_upload_expert(backend, l, g, e, s, dma_cursor, any_dma);
+            dev_dirty[il] = 1;
             ++filled;
         }
+        bool any_dirty = false;
         for (size_t il = 0; il < layers.size(); ++il) {
-            if (dirty[il] && layers[il].d_slot_map) {
+            if (dev_dirty[il] && layers[il].d_slot_map) {
                 ggml_backend_tensor_set_async(backend, layers[il].d_slot_map, layers[il].slot_map->data, 0, ggml_nbytes(layers[il].d_slot_map));
+                any_dirty = true;
             }
         }
-        ggml_backend_synchronize(backend);
+        if (any_dma || any_dirty) {
+            ggml_backend_synchronize(backend);
+        }
         LLAMA_LOG_INFO("qwen4 dev-route: pre-filled %zu slots from %s\n", filled, path);
+    }
+
+    void dev_drain_cpu_jobs() {
+        if (!dev_mem.host) {
+            return;
+        }
+        const size_t n_layers = layers.size();
+        for (size_t il = 0; il < n_layers; ++il) {
+            if (!layers[il].dev_bound) {
+                continue;
+            }
+            const uint32_t req = __atomic_load_n(&dev_mem.host->req_seqs[il], __ATOMIC_ACQUIRE);
+            while (__atomic_load_n(&dev_mem.host->layers[il].done_seq, __ATOMIC_ACQUIRE) != req) {
+                qwen4_cpu_pause();
+            }
+        }
     }
 
     void dev_drain_gpu_and_cpu() {
@@ -2427,21 +2719,48 @@ struct llama_moe_cache::impl {
         }
         if (!devices.empty()) {
             ggml_backend_synchronize(devices.front().backend);
-            dev_async_dma_pending = false;
+            dev_compute_dma_pending = false;
         }
-        if (dev_step_pending && dev_shared_host) {
+        if (dev_step_pending) {
             // Drain any CPU miss jobs published by a route kernel whose merge was not submitted.
-            const size_t n_layers = layers.size();
-            for (size_t il = 0; il < n_layers; ++il) {
-                if (!layers[il].dev_bound) {
-                    continue;
-                }
-                const uint32_t req = __atomic_load_n(&dev_shared_host->req_seqs[il], __ATOMIC_ACQUIRE);
-                while (__atomic_load_n(&dev_shared_host->layers[il].done_seq, __ATOMIC_ACQUIRE) != req) {
-                    qwen4_cpu_pause();
-                }
-            }
+            dev_drain_cpu_jobs();
             dev_step_pending = false;
+        }
+    }
+
+    // Snapshot completed GPU route feedback into dev_staged without mutating cache state or stats.
+    // Must only be called when the GPU compute stream is synchronized.
+    void dev_capture_routes() {
+        if (!dev_mem.host) {
+            return;
+        }
+        const size_t n_layers = layers.size();
+        for (size_t il = 0; il < n_layers; ++il) {
+            if (!layers[il].dev_bound) {
+                continue;
+            }
+            const uint32_t rseq = __atomic_load_n(&dev_mem.host->route_seqs[il], __ATOMIC_ACQUIRE);
+            if (rseq == dev_last_route_seq[il]) {
+                continue;
+            }
+            dev_last_route_seq[il] = rseq;
+
+            const auto & slot = dev_mem.host->layers[il];
+            const int32_t n_rows = std::clamp<int32_t>((int32_t) dev_mem.host->route_nrows[il], 0, QWEN4_MOE_DEV_MAX_ROWS);
+            const int32_t total = n_rows * QWEN4_MOE_DEV_TOP_K;
+            layer & l = layers[il];
+            group & g = groups[l.ig];
+            const int32_t n_exp = std::min<int32_t>(g.lru.n_expert, (int32_t) dev_score[il].size());
+
+            dev_staged_layer rec;
+            rec.il     = (int32_t) il;
+            rec.n_rows = n_rows;
+            for (int32_t i = 0; i < total; ++i) {
+                const int32_t e = slot.route_ids[i];
+                rec.ids[i] = e;
+                rec.is_hit[i] = (e >= 0 && e < n_exp && g.lru.slot_map[il][e] >= 0 && g.lru.slot_map[il][e] < g.n_slots) ? 1 : 0;
+            }
+            dev_staged.push_back(rec);
         }
     }
 
@@ -2459,28 +2778,30 @@ struct llama_moe_cache::impl {
             // shared route_ids/multi_seq cannot be overwritten (and before a fallback/large ubatch can
             // mutate host slot_maps in copy()). Skip async swaps when transitioning off dev-route.
             dev_drain_gpu_and_cpu();
-            dev_post_sync(/*allow_swaps=*/use_dev_route, /*keep_active=*/false);
+            dev_post_sync(/*allow_swaps=*/use_dev_route);
         }
         if (use_dev_route) {
+            dev_staged.clear();
             dev_step_multi_seq = multi_seq;
-            dev_step_had_route = false;
             dev_step_pending = true;
             dev_cpu_pool.begin_step();
         } else {
-            if (dev_async_dma_pending && !devices.empty()) {
+            if (dev_compute_dma_pending && !devices.empty()) {
                 ggml_backend_synchronize(devices.front().backend);
-                dev_async_dma_pending = false;
+                dev_compute_dma_pending = false;
             }
             dev_cpu_pool.sleep_now();
         }
     }
 
     void dev_abort_step() {
-        if (!dev_route_enabled || !dev_shared_host) {
+        if (!dev_route_enabled || !dev_mem.host) {
+            uploads.clear();
             return;
         }
         dev_step_multi_seq = false;
-        dev_step_had_route = false;
+        dev_staged.clear();
+        uploads.clear();
         dev_drain_gpu_and_cpu();
         dev_cpu_pool.end_step();
         // Discard partial route feedback from the aborted step without mutating cache slots or issuing DMAs.
@@ -2489,66 +2810,57 @@ struct llama_moe_cache::impl {
             if (!layers[il].dev_bound) {
                 continue;
             }
-            dev_last_route_seq[il] = __atomic_load_n(&dev_shared_host->route_seqs[il], __ATOMIC_ACQUIRE);
+            dev_last_route_seq[il] = __atomic_load_n(&dev_mem.host->route_seqs[il], __ATOMIC_ACQUIRE);
         }
     }
 
-    void dev_post_sync(bool allow_swaps = true, bool keep_active = false) {
-        if (!dev_route_enabled || !dev_shared_host) {
+    void dev_post_sync(bool allow_swaps = true) {
+        if (!dev_route_enabled || !dev_mem.host) {
             return;
         }
         // Called immediately after ggml_backend_sched_synchronize(sched) or dev_drain_gpu_and_cpu(),
         // so all queued GPU ops and any prior async swap DMAs on ctx_tgt's FIFO stream have completed.
-        dev_async_dma_pending = false;
+        dev_compute_dma_pending = false;
         const bool step_multi_seq = dev_step_multi_seq;
-        if (keep_active) {
-            // Mid-ubatch settlement from copy(): keep workers awake and preserve dev_step_pending /
-            // dev_step_multi_seq for any remaining dev-route layers in the same graph.
-            dev_step_pending = true;
-            dev_cpu_pool.begin_step();
-        } else {
-            dev_step_pending = false;
-            dev_step_multi_seq = false;
-            dev_cpu_pool.end_step();
+        if (dev_step_pending) {
+            dev_drain_cpu_jobs();
         }
-        bool any_ran = false;
+        dev_step_pending = false;
+        dev_step_multi_seq = false;
+        dev_cpu_pool.end_step();
+
+        dev_capture_routes();
+        if (dev_staged.empty()) {
+            return;
+        }
+
         uint64_t step_hits = 0, step_misses = 0;
         const size_t n_layers = layers.size();
-        std::vector<uint8_t> dirty(n_layers, 0);
+        std::fill(dev_dirty.begin(), dev_dirty.end(), 0);
         ggml_backend_t backend = devices.front().backend;
         size_t dma_cursor = 0;
+        bool any_dma = false;
         constexpr int max_warm_fills_per_step = 256;
         int warm_fills = 0;
 
-        for (size_t il = 0; il < n_layers; ++il) {
-            if (!layers[il].dev_bound) {
-                continue;
-            }
-            const uint32_t rseq = __atomic_load_n(&dev_shared_host->route_seqs[il], __ATOMIC_ACQUIRE);
-            if (rseq == dev_last_route_seq[il]) {
-                continue;
-            }
-            dev_last_route_seq[il] = rseq;
-            any_ran = true;
+        for (const auto & rec : dev_staged) {
+            const int32_t il = rec.il;
             ++dev_stat_total_layers;
 
-            const auto & slot = dev_shared_host->layers[il];
-            const int32_t n_rows = std::min<int32_t>((int32_t) dev_shared_host->route_nrows[il], QWEN4_MOE_DEV_MAX_ROWS);
             layer & l = layers[il];
             group & g = groups[l.ig];
-            const int32_t total = n_rows * QWEN4_MOE_DEV_TOP_K;
-            // First evaluate all hits/misses against the pre-fill slot_map (matching GPU routing truth),
-            // then perform warm fills so multiple rows hitting the same newly-filled expert count as misses.
+            const int32_t n_exp = std::min<int32_t>(g.lru.n_expert, (int32_t) dev_score[il].size());
+            const int32_t total = rec.n_rows * QWEN4_MOE_DEV_TOP_K;
+
             int32_t layer_misses[QWEN4_MOE_DEV_MAX_SLOTS];
             int32_t n_layer_misses = 0;
             for (int32_t i = 0; i < total; ++i) {
-                const int32_t e = slot.route_ids[i];
-                if (e < 0 || e >= 256) {
+                const int32_t e = rec.ids[i];
+                if (e < 0 || e >= n_exp) {
                     continue;
                 }
                 dev_score[il][e] += 1.0f;
-                const int32_t s = g.lru.slot_map[il][e];
-                if (s >= 0 && s < g.n_slots) {
+                if (rec.is_hit[i]) {
                     ++dev_stat_hits;
                     ++step_hits;
                 } else {
@@ -2571,6 +2883,9 @@ struct llama_moe_cache::impl {
             }
             for (int32_t m = 0; m < n_layer_misses; ++m) {
                 const int32_t e = layer_misses[m];
+                if (g.lru.slot_map[il][e] >= 0 && g.lru.slot_map[il][e] < g.n_slots) {
+                    continue;
+                }
                 if (g.lru.n_filled < g.n_slots && warm_fills < max_warm_fills_per_step) {
                     const int32_t ns = g.lru.n_filled++;
                     const int32_t key = g.lru.make_key(il, e);
@@ -2578,8 +2893,8 @@ struct llama_moe_cache::impl {
                     g.lru.key_of[ns] = key;
                     g.lru.use(il, key);
                     g.lru.move(ns, g.lru.class_of(key));
-                    dev_upload_expert(backend, l, g, e, ns, dma_cursor);
-                    dirty[il] = 1;
+                    dev_upload_expert(backend, l, g, e, ns, dma_cursor, any_dma);
+                    dev_dirty[il] = 1;
                     ++warm_fills;
                     ++dev_stat_fills;
                 } else {
@@ -2587,32 +2902,23 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        dev_staged.clear();
 
-        const bool had_route = any_ran || (!keep_active && dev_step_had_route);
-        if (keep_active) {
-            if (any_ran) {
-                dev_step_had_route = true;
-            }
-        } else {
-            dev_step_had_route = false;
-        }
-        if (!had_route) {
-            return;
-        }
-        if (!keep_active) {
-            ++dev_step_count;
-        }
+        ++dev_step_count;
         dev_win_hits   += step_hits;
         dev_win_misses += step_misses;
-        if (any_ran && step_multi_seq) {
-            dev_win_multi_seq = true;
-        }
 
-        // Concurrent-only (ubatch with >= 2 distinct sequences) miss-driven adaptive swaps for full groups:
-        // - Single-sequence C=1 (regardless of n_tokens) or low miss rate (<22%): preserves exact configured
-        //   dev_swap_period / dev_swap_cap / 0.96 decay / 1.75 threshold (zero C=1 behavioral change).
-        // - Concurrent C>=2 with elevated miss rate (>=22% / >=32%): faster cadence and larger batch
-        //   bounded by dev_swap_adaptive_cap and remaining staging slots after warm_fills to avoid mid-step sync stalls.
+        // Concurrent-only (current ubatch has >= 2 distinct sequences) miss-driven adaptive swaps for full groups:
+        // - Synchronized single-sequence C=1 decode (including after concurrency drops back to 1): preserves exact
+        //   synchronous modulo swap cadence (dev_step_count % dev_swap_period == 0, deferred rather than skipped if
+        //   allow_swaps=false) and dev_swap_cap / 0.96 decay / 1.75 threshold, starting with 8-slot initial staging
+        //   (and never triggering 64-slot expansion itself; if a prior C>=2 step already expanded staging, that capacity
+        //   remains available).
+        //   (Back-to-back unsynchronized dev-route ubatches are drained in dev_pre_step() before launching the next
+        //   ubatch so shared route_ids cannot be overwritten.)
+        // - Concurrent C>=2 with elevated miss rate (>=22% / >=32%): plans swaps first, and lazily expands staging
+        //   to 64 slots only when actual threshold-passing stageable swaps exceed held pinned capacity.
+        const bool use_concurrent_policy = step_multi_seq;
         const size_t win_tot = dev_win_hits + dev_win_misses;
         const double win_miss_rate = win_tot > 0 ? (double) dev_win_misses / (double) win_tot : 0.0;
         const size_t since_swap = dev_step_count - dev_last_swap_step;
@@ -2620,115 +2926,300 @@ struct llama_moe_cache::impl {
         int eff_cap    = dev_swap_cap;
         float eff_decay  = 0.96f;
         float eff_thresh = 1.75f;
-        const int n_groups = std::max<int>(1, (int) groups.size());
-        const int rem_dma = (dma_cursor < dev_dma_slots) ? (int) (dev_dma_slots - dma_cursor) : 0;
-        const int adaptive_per_group = std::min(dev_swap_adaptive_cap, rem_dma) / n_groups;
-        if (dev_swap_cap > 0 && adaptive_per_group > dev_swap_cap && dev_win_multi_seq && win_tot >= 128) {
-            if (win_miss_rate >= 0.32) {
-                eff_period = std::min(dev_swap_period, 4);
-                eff_cap    = adaptive_per_group;
-                eff_decay  = 0.80f;
-                eff_thresh = 1.10f;
-            } else if (win_miss_rate >= 0.22) {
-                eff_period = std::min(dev_swap_period, 8);
-                eff_cap    = std::min(adaptive_per_group, std::max(dev_swap_cap, 24));
-                eff_decay  = 0.88f;
-                eff_thresh = 1.30f;
+        bool elevated = false;
+        int n_stageable_groups = 0;
+        size_t elevated_total_budget = 0;
+        auto compute_elevated_budget = [&](size_t avail_slots) -> size_t {
+            if (n_stageable_groups <= 0 || dev_swap_adaptive_cap <= 0) {
+                return 0;
             }
-        }
-        if (allow_swaps && eff_cap > 0 && since_swap >= (size_t) eff_period) {
-            dev_last_swap_step = dev_step_count;
-            dev_win_hits = 0;
-            dev_win_misses = 0;
-            dev_win_multi_seq = false;
-            for (group & g : groups) {
-                if (g.lru.n_filled < g.n_slots) {
-                    continue;
-                }
-                // Collect recent missed candidates in this group
-                struct cand { float score; int32_t il; int32_t e; };
-                std::vector<cand> cands;
-                for (int32_t il : g.layers) {
-                    if (!layers[il].dev_bound) {
+            const size_t cap_lim = std::min<size_t>((size_t) dev_swap_adaptive_cap, avail_slots);
+            if (win_miss_rate >= 0.32) {
+                return cap_lim;
+            }
+            const size_t mid_lim = (size_t) std::max(dev_swap_cap, 24) * (size_t) n_stageable_groups;
+            return std::min(cap_lim, mid_lim);
+        };
+        if (use_concurrent_policy && allow_swaps && dev_swap_cap > 0 && win_tot >= 128 && win_miss_rate >= 0.22) {
+            const int cand_period = win_miss_rate >= 0.32 ? std::min(dev_swap_period, 4) : std::min(dev_swap_period, 8);
+            if (since_swap >= (size_t) cand_period) {
+                for (const group & g : groups) {
+                    if (g.lru.n_filled < g.n_slots || g.layers.empty()) {
                         continue;
                     }
-                    for (int32_t e = 0; e < 256; ++e) {
-                        if (dev_recent_miss[il][e]) {
-                            dev_recent_miss[il][e] = 0;
-                            if (g.lru.slot_map[il][e] < 0 || g.lru.slot_map[il][e] >= g.n_slots) {
-                                cands.push_back({ dev_score[il][e], il, e });
-                            }
-                        }
+                    if (!dev_layer_uses_dma_staging(layers[g.layers.front()])) {
+                        continue;
                     }
-                }
-                if (!cands.empty()) {
-                    const size_t k_max = std::min<size_t>(cands.size(), (size_t) eff_cap);
-                    std::partial_sort(cands.begin(), cands.begin() + k_max, cands.end(),
-                        [](const cand & a, const cand & b) { return a.score > b.score; });
-
-                    // Find k_max coldest occupied slots in this group
-                    struct vic { float score; int32_t s; };
-                    std::vector<vic> vics;
-                    vics.reserve(g.n_slots);
-                    for (int32_t s = 0; s < g.n_slots; ++s) {
-                        const int32_t key = g.lru.key_of[s];
-                        if (key >= 0) {
-                            const int32_t vil = g.lru.key_layer(key);
-                            const int32_t ve  = g.lru.key_expert(key);
-                            if (vil >= 0 && (size_t) vil < dev_score.size() && ve >= 0 && (size_t) ve < dev_score[vil].size()) {
-                                vics.push_back({ dev_score[vil][ve], s });
-                            }
+                    bool group_has_cand = false;
+                    for (int32_t il : g.layers) {
+                        if (!layers[il].dev_bound) {
+                            continue;
                         }
-                    }
-                    const size_t v_max = std::min(k_max, vics.size());
-                    if (v_max > 0) {
-                        std::partial_sort(vics.begin(), vics.begin() + v_max, vics.end(),
-                            [](const vic & a, const vic & b) { return a.score < b.score; });
-                        for (size_t i = 0; i < v_max; ++i) {
-                            if (cands[i].score <= vics[i].score * eff_thresh) {
+                        const int32_t n_exp = std::min<int32_t>(g.lru.n_expert, (int32_t) dev_score[il].size());
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            if (dev_recent_miss[il][e] && (g.lru.slot_map[il][e] < 0 || g.lru.slot_map[il][e] >= g.n_slots)) {
+                                group_has_cand = true;
                                 break;
                             }
-                            const int32_t s = vics[i].s;
-                            const int32_t old_key = g.lru.key_of[s];
-                            const int32_t old_il  = g.lru.key_layer(old_key);
-                            const int32_t old_e   = g.lru.key_expert(old_key);
-                            g.lru.slot_map[old_il][old_e] = g.lru.empty;
-                            dirty[old_il] = 1;
-
-                            const int32_t nil = cands[i].il;
-                            const int32_t ne  = cands[i].e;
-                            g.lru.slot_map[nil][ne] = s;
-                            g.lru.key_of[s] = g.lru.make_key(nil, ne);
-                            dev_upload_expert(backend, layers[nil], g, ne, s, dma_cursor);
-                            dirty[nil] = 1;
-                            ++dev_stat_swaps;
+                        }
+                        if (group_has_cand) {
+                            break;
                         }
                     }
+                    if (group_has_cand) {
+                        ++n_stageable_groups;
+                    }
                 }
-                // Decay scores across this group
-                for (int32_t il : g.layers) {
-                    for (int32_t e = 0; e < 256; ++e) {
-                        dev_score[il][e] *= eff_decay;
+                const bool can_try_expand = !dev_dma_expand_attempted && dev_dma_slots < dev_dma_slots_concurrent;
+                const size_t cur_avail_dma = (dev_dma_buf && dma_cursor < dev_dma_slots) ? (dev_dma_slots - dma_cursor) : 0;
+                const size_t max_possible_dma = can_try_expand ? dev_dma_slots_concurrent : cur_avail_dma;
+                const size_t max_total_budget = compute_elevated_budget(max_possible_dma);
+                if (n_stageable_groups > 0 && max_total_budget > (size_t) dev_swap_cap) {
+                    elevated = true;
+                    elevated_total_budget = max_total_budget;
+                    eff_period = cand_period;
+                    // Allow each stageable group to propose up to the full shared budget so global gain_ratio
+                    // ranking allocates all available slots across groups without premature per-group truncation.
+                    eff_cap    = (int) max_total_budget;
+                    eff_decay  = win_miss_rate >= 0.32 ? 0.80f : 0.88f;
+                    eff_thresh = win_miss_rate >= 0.32 ? 1.10f : 1.30f;
+                }
+            }
+        }
+        bool swap_due = false;
+        if (eff_cap > 0) {
+            if (use_concurrent_policy) {
+                swap_due = allow_swaps && (since_swap >= (size_t) eff_period);
+            } else {
+                const bool c1_due = (dev_step_count % (size_t) dev_swap_period == 0) || dev_c1_swap_deferred;
+                if (c1_due) {
+                    if (allow_swaps) {
+                        swap_due = true;
+                    } else {
+                        dev_c1_swap_deferred = true;
                     }
                 }
             }
         }
+        if (swap_due) {
+            // Phase 1: plan all swaps across full groups using pre-reserved scratch buffers before
+            // mutating slot_maps/key_of, expanding staging, or issuing DMAs.
+            // Returns total stageable swaps planned (before applying any cross-group quota).
+            auto plan_swaps = [&](int stageable_cap, float thresh) -> size_t {
+                dev_swap_planned.clear();
+                dev_swap_deferred.clear();
+                dev_full_groups.clear();
+                size_t n_planned_staged = 0;
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    group & g = groups[ig];
+                    if (g.lru.n_filled < g.n_slots) {
+                        continue;
+                    }
+                    dev_full_groups.push_back(ig);
+                    dev_swap_cands.clear();
+                    for (int32_t il : g.layers) {
+                        if (!layers[il].dev_bound) {
+                            continue;
+                        }
+                        const int32_t n_exp = std::min<int32_t>(g.lru.n_expert, (int32_t) dev_score[il].size());
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            if (dev_recent_miss[il][e]) {
+                                if (g.lru.slot_map[il][e] < 0 || g.lru.slot_map[il][e] >= g.n_slots) {
+                                    dev_swap_cands.push_back({ dev_score[il][e], il, e });
+                                }
+                            }
+                        }
+                    }
+                    if (!dev_swap_cands.empty()) {
+                        const bool group_staged = !g.layers.empty() && dev_layer_uses_dma_staging(layers[g.layers.front()]);
+                        const int group_cap = group_staged ? stageable_cap : dev_swap_cap;
+                        const size_t k_max = std::min<size_t>(dev_swap_cands.size(), (size_t) group_cap);
+                        std::partial_sort(dev_swap_cands.begin(), dev_swap_cands.begin() + k_max, dev_swap_cands.end(),
+                            [](const dev_swap_cand & a, const dev_swap_cand & b) { return a.score > b.score; });
 
+                        dev_swap_vics.clear();
+                        for (int32_t s = 0; s < g.n_slots; ++s) {
+                            const int32_t key = g.lru.key_of[s];
+                            if (key >= 0) {
+                                const int32_t vil = g.lru.key_layer(key);
+                                const int32_t ve  = g.lru.key_expert(key);
+                                if (vil >= 0 && (size_t) vil < dev_score.size() && ve >= 0 && (size_t) ve < dev_score[vil].size()) {
+                                    dev_swap_vics.push_back({ dev_score[vil][ve], s });
+                                }
+                            }
+                        }
+                        const size_t v_max = std::min(k_max, dev_swap_vics.size());
+                        if (v_max > 0) {
+                            std::partial_sort(dev_swap_vics.begin(), dev_swap_vics.begin() + v_max, dev_swap_vics.end(),
+                                [](const dev_swap_vic & a, const dev_swap_vic & b) { return a.score < b.score; });
+                            size_t n_accepted = 0;
+                            for (size_t i = 0; i < v_max; ++i) {
+                                if (dev_swap_cands[i].score <= dev_swap_vics[i].score * thresh) {
+                                    break;
+                                }
+                                const int32_t s = dev_swap_vics[i].s;
+                                const int32_t old_key = g.lru.key_of[s];
+                                const float denom = std::max(dev_swap_vics[i].score, 1e-6f);
+                                dev_swap_planned.push_back({
+                                    ig, s,
+                                    g.lru.key_layer(old_key), g.lru.key_expert(old_key),
+                                    dev_swap_cands[i].il, dev_swap_cands[i].e,
+                                    group_staged,
+                                    dev_swap_cands[i].score,
+                                    dev_swap_cands[i].score / denom
+                                });
+                                if (group_staged) {
+                                    ++n_planned_staged;
+                                }
+                                ++n_accepted;
+                            }
+                            // On concurrent adaptive steps, preserve miss feedback for any candidates beyond
+                            // group_cap that still exceed the coldest remaining victim slot in this group;
+                            // C=1 retains exact baseline swap/decay semantics.
+                            if (use_concurrent_policy && n_accepted == v_max &&
+                                    dev_swap_cands.size() > v_max && dev_swap_vics.size() > v_max) {
+                                float min_rem_vic = dev_swap_vics[v_max].score;
+                                for (size_t j = v_max + 1; j < dev_swap_vics.size(); ++j) {
+                                    min_rem_vic = std::min(min_rem_vic, dev_swap_vics[j].score);
+                                }
+                                const float cutoff = min_rem_vic * thresh;
+                                for (size_t i = v_max; i < dev_swap_cands.size(); ++i) {
+                                    if (dev_swap_cands[i].score > cutoff) {
+                                        dev_swap_deferred.push_back(dev_swap_cands[i]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return n_planned_staged;
+            };
+
+            const bool async_staged_bound = use_concurrent_policy && warm_fills == 0;
+            const size_t init_avail_dma = (dev_dma_buf && dma_cursor < dev_dma_slots) ? (dev_dma_slots - dma_cursor) : 0;
+            size_t n_planned_staged = plan_swaps(eff_cap, eff_thresh);
+            size_t staged_quota = (async_staged_bound && dev_dma_buf) ? init_avail_dma : SIZE_MAX;
+            if (elevated) {
+                if (n_planned_staged > init_avail_dma && !dev_dma_expand_attempted && dev_dma_slots < dev_dma_slots_concurrent) {
+                    dev_dma_expand_attempted = true;
+                    if (dma_cursor > 0) {
+                        ggml_backend_synchronize(backend);
+                        dma_cursor = 0;
+                    }
+                    if (auto bigger = dev_alloc_dma_buf(ggml_backend_get_device(backend), dev_dma_slots_concurrent)) {
+                        dev_dma_buf = std::move(bigger);
+                        dev_dma_slots = dev_dma_slots_concurrent;
+                    }
+                }
+                const size_t actual_avail_dma = (dev_dma_buf && dma_cursor < dev_dma_slots) ? (dev_dma_slots - dma_cursor) : 0;
+                const size_t actual_total_budget = compute_elevated_budget(actual_avail_dma);
+                if (actual_total_budget == 0) {
+                    if (since_swap < (size_t) dev_swap_period) {
+                        swap_due = false;
+                        dev_swap_planned.clear();
+                        dev_swap_deferred.clear();
+                    } else {
+                        eff_cap    = dev_swap_cap;
+                        eff_decay  = 0.96f;
+                        eff_thresh = 1.75f;
+                        n_planned_staged = plan_swaps(eff_cap, eff_thresh);
+                        staged_quota = (async_staged_bound && dev_dma_buf) ? actual_avail_dma : SIZE_MAX;
+                    }
+                } else {
+                    staged_quota = std::min(elevated_total_budget, actual_total_budget);
+                }
+            }
+
+            if (swap_due) {
+                // If total stageable swaps across all groups exceed the shared staging quota,
+                // fairly allocate slots by highest relative gain across all groups (zero heap alloc)
+                // and preserve miss eligibility for any truncated candidates (all scores decay uniformly).
+                size_t n_commit = dev_swap_planned.size();
+                if (n_planned_staged > staged_quota) {
+                    auto staged_begin = std::partition(dev_swap_planned.begin(), dev_swap_planned.end(),
+                        [](const dev_planned_swap & sw) { return !sw.staged; });
+                    const size_t n_non_staged = (size_t) (staged_begin - dev_swap_planned.begin());
+                    const size_t keep_staged = std::min(staged_quota, (size_t) (dev_swap_planned.end() - staged_begin));
+                    if (keep_staged < (size_t) (dev_swap_planned.end() - staged_begin)) {
+                        std::partial_sort(staged_begin, staged_begin + keep_staged, dev_swap_planned.end(),
+                            [](const dev_planned_swap & a, const dev_planned_swap & b) {
+                                return a.gain_ratio != b.gain_ratio ? a.gain_ratio > b.gain_ratio : a.cand_score > b.cand_score;
+                            });
+                    }
+                    n_commit = n_non_staged + keep_staged;
+                }
+
+                // Phase 2: commit selected swaps, reset recent_miss flags, decay scores uniformly, and
+                // retain miss eligibility for any quota-truncated or cap-deferred concurrent candidates.
+                dev_last_swap_step = dev_step_count;
+                dev_win_hits = 0;
+                dev_win_misses = 0;
+                dev_c1_swap_deferred = false;
+                for (size_t i = 0; i < n_commit; ++i) {
+                    const auto & sw = dev_swap_planned[i];
+                    group & g = groups[sw.ig];
+                    g.lru.slot_map[sw.old_il][sw.old_e] = g.lru.empty;
+                    dev_dirty[sw.old_il] = 1;
+
+                    const int32_t new_key = g.lru.make_key(sw.new_il, sw.new_e);
+                    g.lru.slot_map[sw.new_il][sw.new_e] = sw.slot;
+                    g.lru.key_of[sw.slot] = new_key;
+                    g.lru.use(sw.new_il, new_key);
+                    g.lru.move(sw.slot, g.lru.class_of(new_key));
+                    dev_upload_expert(backend, layers[sw.new_il], g, sw.new_e, sw.slot, dma_cursor, any_dma);
+                    dev_dirty[sw.new_il] = 1;
+                    ++dev_stat_swaps;
+                }
+                for (size_t ig : dev_full_groups) {
+                    group & g = groups[ig];
+                    for (int32_t il : g.layers) {
+                        const int32_t n_exp = std::min<int32_t>(g.lru.n_expert, (int32_t) dev_score[il].size());
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            dev_recent_miss[il][e] = 0;
+                            dev_score[il][e] *= eff_decay;
+                        }
+                    }
+                }
+                // Retain miss eligibility for quota/cap-truncated concurrent candidates while letting
+                // all scores decay uniformly so candidate/victim ratios stay invariant without pinning
+                // stale experts from earlier prompts across topic shifts.
+                for (size_t i = n_commit; i < dev_swap_planned.size(); ++i) {
+                    const auto & sw = dev_swap_planned[i];
+                    dev_recent_miss[sw.new_il][sw.new_e] = 1;
+                }
+                for (const auto & c : dev_swap_deferred) {
+                    dev_recent_miss[c.il][c.e] = 1;
+                }
+            }
+        }
+
+        uint8_t * map_stage_base = dev_dma_buf
+            ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_dma_buf.get())) + dev_dma_slots * dev_dma_stride
+            : nullptr;
         bool any_dirty = false;
         for (size_t il = 0; il < n_layers; ++il) {
-            if (dirty[il] && layers[il].d_slot_map) {
-                ggml_backend_tensor_set_async(backend, layers[il].d_slot_map, layers[il].slot_map->data, 0, ggml_nbytes(layers[il].d_slot_map));
+            if (dev_dirty[il] && layers[il].d_slot_map) {
+                const size_t map_bytes = ggml_nbytes(layers[il].d_slot_map);
+                const void * src_map = layers[il].slot_map->data;
+                if (map_stage_base && il < (size_t) QWEN4_MOE_DEV_MAX_LAYERS && map_bytes <= dev_dma_map_stride) {
+                    uint8_t * dst_map = map_stage_base + il * dev_dma_map_stride;
+                    std::memcpy(dst_map, src_map, map_bytes);
+                    src_map = dst_map;
+                }
+                ggml_backend_tensor_set_async(backend, layers[il].d_slot_map, src_map, 0, map_bytes);
                 any_dirty = true;
             }
         }
-        // Keep warm_fills synchronized; steady-state swaps stay async on ctx_tgt's FIFO stream
-        // so PCIe DMA overlaps with host sampling and ctx_dft drafting on its separate stream.
-        if (dma_cursor > 0 || any_dirty) {
-            if (warm_fills > 0) {
-                ggml_backend_synchronize(backend);
-                dev_async_dma_pending = false;
+        // Keep warm_fills and pure C=1 modulo swaps synchronized (matching baseline semantics);
+        // concurrent C>=2 steady-state swaps stay async on ctx_tgt's FIFO stream so PCIe DMA
+        // overlaps with host sampling and ctx_dft drafting on its separate stream.
+        const bool keep_async = use_concurrent_policy && warm_fills == 0;
+        if (any_dma || any_dirty) {
+            if (keep_async) {
+                dev_compute_dma_pending = true;
             } else {
-                dev_async_dma_pending = true;
+                ggml_backend_synchronize(backend);
+                dev_compute_dma_pending = false;
             }
         }
     }
@@ -2803,19 +3294,56 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     if (pimpl->dev_route_enabled && cpu_part &&
+            g.cparams.cb_eval == nullptr &&
+            !layer.biases && !layer.down_bias && layer.silu_unclamped && layer.gate_up_exps == nullptr &&
             g.n_tokens >= 1 && g.n_tokens <= QWEN4_MOE_DEV_MAX_ROWS &&
             il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].dev_bound &&
             selected_experts->type == GGML_TYPE_I32 &&
             selected_experts->ne[0] == QWEN4_MOE_DEV_TOP_K &&
             selected_experts->ne[1] >= 1 && selected_experts->ne[1] <= QWEN4_MOE_DEV_MAX_ROWS &&
             pimpl->n_zero >= QWEN4_MOE_DEV_TOP_K) {
-        pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
-        if (!pimpl->dev_logged_active) {
-            pimpl->dev_logged_active = true;
-            LLAMA_LOG_INFO("qwen4 dev-route graph path active (zero-split HIP graph)\n");
+        const auto & bl = pimpl->layers[il];
+        bool dev_eligible = bl.experts.size() == 3 &&
+            layer.gate_exps == bl.experts[0] &&
+            layer.up_exps   == bl.experts[1] &&
+            layer.down_exps == bl.experts[2];
+        if (dev_eligible) {
+            for (ggml_tensor * w : { layer.gate_exps, layer.up_exps, layer.down_exps }) {
+                if (g.get_weight_scale(w) != nullptr || g.get_input_scale(w) != nullptr) {
+                    dev_eligible = false;
+                    break;
+                }
+                ggml_tensor * experts = pimpl->get_experts(w);
+                if (experts == nullptr) {
+                    dev_eligible = false;
+                    break;
+                }
+                ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0],
+                    w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+                ggml_tensor * probe = ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, nullptr, nullptr);
+                if (w->type == GGML_TYPE_NVFP4) {
+                    ggml_prec_set_acc(probe, GGML_PREC_BF16);
+                }
+                g.prec_policy.apply(probe, w);
+                const ggml_prec p_acc  = ggml_prec_get_acc(probe);
+                const ggml_prec p_src1 = ggml_prec_get_src(probe, 1);
+                if ((p_acc != GGML_PREC_UNDEFINED && p_acc != GGML_PREC_F32) ||
+                        (p_src1 != GGML_PREC_UNDEFINED && p_src1 != GGML_PREC_F32) ||
+                        !ggml_backend_supports_op(pimpl->backend(il), probe)) {
+                    dev_eligible = false;
+                    break;
+                }
+            }
         }
-        // Return selected_experts as sentinel slots with cpu_ids=nullptr; build_experts emits GPU Op A -> Op B -> Op C.
-        return { il, selected_experts, nullptr };
+        if (dev_eligible) {
+            pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+            if (!pimpl->dev_logged_active) {
+                pimpl->dev_logged_active = true;
+                LLAMA_LOG_INFO("qwen4 dev-route graph path active (zero-split HIP graph)\n");
+            }
+            // Return selected_experts as sentinel slots with cpu_ids=nullptr; build_experts emits GPU Op A -> Op B -> Op C.
+            return { il, selected_experts, nullptr };
+        }
     }
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
@@ -3005,6 +3533,10 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
+    struct uploads_cleaner {
+        std::vector<moe_cache_reader::range> & v;
+        ~uploads_cleaner() { v.clear(); }
+    } clear_uploads{ pimpl->uploads };
     if (!pimpl->uploads.empty()) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
@@ -3020,6 +3552,21 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    }
+    if (pimpl->pinned_fill_packet) {
+        res[ggml_backend_buffer_get_type(pimpl->pinned_fill_packet.get())] += ggml_backend_buffer_get_size(pimpl->pinned_fill_packet.get());
+    }
+    if (pimpl->dev_dma_buf) {
+        res[ggml_backend_buffer_get_type(pimpl->dev_dma_buf.get())] += ggml_backend_buffer_get_size(pimpl->dev_dma_buf.get());
+    }
+    if (!pimpl->devices.empty()) {
+        if (pimpl->dev_mem.host_bytes > 0) {
+            auto host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(pimpl->devices.front().backend));
+            res[host_buft ? host_buft : ggml_backend_cpu_buffer_type()] += pimpl->dev_mem.host_bytes;
+        }
+        if (pimpl->dev_mem.dev_bytes > 0) {
+            res[pimpl->devices.front().buft] += pimpl->dev_mem.dev_bytes;
+        }
     }
     if (pimpl->reader) {
         for (const auto & [backend, st] : pimpl->reader->stages) {
