@@ -1,49 +1,67 @@
 # llama.cpp — AMD `gfx906` / MI50 Fork
 
-**High-performance `llama.cpp` fork for AMD Vega 20 (`gfx906`: Radeon Instinct MI50 / MI60 / Radeon VII)**, deeply optimized for **Qwen4-35B-A3B** while delivering broad speedups across other GGUF and MoE models.
+**High-performance `llama.cpp` fork for AMD Vega 20 (`gfx906`: Radeon Instinct MI50 / MI60 / Radeon VII)**, deeply optimized for **Qwen4-35B-A3B** while also accelerating other GGUF and MoE models.
 
-## Best Measured Speeds — Qwen4-35B-A3B (`Q4_K_M` + Slim MTP)
+## Benchmarks — Qwen4-35B-A3B (`Q4_K_M` + Slim MTP)
 
-Tested with [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF) (**`Q4_K_M`** target + **`Q4_K_M`** Slim MTP `n_max=1` + **`Q8_0`** KV Cache, `221K` context, `--parallel 2`) on a single **MI50 16GB @ 140 W** + **i5-13500** + **32 GB DDR5-6400** (`≤ 15.48 GiB` peak VRAM, `0` host swap, 100% bit-exact parity):
+Measured on a single **MI50 16GB @ 140 W** + **i5-13500** + **32 GB DDR5-6400** running [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF) (**`Q4_K_M`** target + **`Q4_K_M`** Slim MTP `n_max=1` + **`Q8_0`** KV cache, `221K` unified context, `--parallel 2 --kv-unified`). All runs stayed at **`≤ 15.48 GiB` VRAM** with **`0` host swap** and verified bit-exact greedy parity.
 
-| Workload (Prompt / Output) | Prefill | Decode | Peak VRAM / Notes |
-|---|---:|---:|---|
-| **Short (`472` / `256`–`512` tok)** | **`273.99 tok/s`** | **`95.88 tok/s`** median / **`98.00 tok/s`** peak (greedy)<br>**`91.73 tok/s`** (daily sampling) | `15.34 GiB`, warm decode (`472`-tok prefill amortizes MoE streaming over a small prompt) |
-| **16K (`16,384` / `1,024` tok)** | **`1,239.78 tok/s`** | **`69.64 tok/s`** (greedy) / **`58.32 tok/s`** (daily) | `15.38 GiB` |
-| **80K Long Thinking (`82,392` / `4,096` tok)** | **`1,056.23 tok/s`** | **`71.62 tok/s`** (daily thinking) | `15.34 GiB` |
-| **205K Vision + Text (`205,001` / `512` tok)** | **`974.35 tok/s`** | **`55.16 tok/s`** | `15.48 GiB`, `mmproj-BF16` on CPU |
-| **Concurrent `C=2` (`--parallel 2`, `2 × 256` tok)** | **`~1,012 tok/s`** (`4K+4K`) | **`125.63 tok/s`** agg (same-topic)<br>**`112.58 tok/s`** agg greedy / **`110.01 tok/s`** daily (diverse)<br>**`107.18 tok/s`** agg (`4K+4K` diverse) | `15.18 GiB`, `53–64 tok/s` per stream (`C=1` greedy token parity verified on tested short + 16K prompts on AVX2/AVX-VNNI x86_64 builds) |
+*Sampling terms: **greedy** = `temp=0`; **daily** = `temp=0.7, top_p=0.95, top_k=20`.*
+
+### Single-Stream (`C=1`)
+
+| Workload (Prompt / Output) | Prefill | Decode | Peak VRAM | Notes |
+|---|---:|---:|---:|---|
+| **Short** (`472` / `256`–`512` tok) | **`296.5 tok/s`** | **`94.3 tok/s`** greedy (`97.3` peak) / **`91.5`** daily | `14.62 GiB` | Warm decode; short prompt amortizes MoE streaming |
+| **16K** (`16,384` / `1,024` tok) | **`1,253.3 tok/s`** | **`63.6 tok/s`** greedy / **`66.5`** daily | `15.38 GiB` | `1,248.6` prefill / `66.2` decode on 16K thinking |
+| **80K Long Thinking** (`82,392` / `4,096` tok) | **`1,072.8 tok/s`** | **`73.1 tok/s`** daily | `15.48 GiB` | `132.8 s` total (`76.8 s` prefill + `56.0 s` decode) |
+| **128K Cold** (`131,072` / `512`–`4,096` tok) | **`1,090.3 tok/s`** | **`73.5 tok/s`** greedy / **`70.2–71.3`** daily | `15.37 GiB` | `70.2` (`512` tok) / `71.3` (`4,096` tok, `177.7 s` total) |
+| **128K Cached Follow-Up** (`131K` cached / `1,024` out) | `— (cached)` | **`63.6 tok/s`** daily | `15.42 GiB` | `0.91 s` TTFT reusing cached `131K` KV |
+| **205K Vision + Text** (`205,001` / `512` tok) | **`973.1 tok/s`** | **`60.7 tok/s`** | `15.40 GiB` | `mmproj-BF16` on CPU (`49` image tokens, `219.2 s` total) |
+
+### Concurrent Dual-Stream (`C=2`, `--parallel 2 --kv-unified`)
+
+Both slots share the `221K` unified KV pool. Pairs that fit within `221K` combined run in parallel; pairs that exceed `221K` (such as two simultaneous `128K` requests) automatically queue until a slot finishes instead of erroring.
+
+| Concurrent Sessions (Output per Stream) | Prefill | Total Decode (Per Stream) | Peak VRAM |
+|---|---:|---:|---:|
+| **Short, same topic** (`2 × 256` tok, greedy) | `—` | **`124.7 tok/s`** (`61–64` each) | `15.22 GiB` |
+| **Short, different topics** (`2 × 256` tok) | `—` | **`113.7 tok/s`** greedy / **`116.7`** daily (`56–59` each) | `15.22 GiB` |
+| **Two `4K` prompts** (`5K + 4K` / `2 × 256` tok, greedy) | **`1,084.0 tok/s`** | **`106.1 tok/s`** (`52–54` each) | `15.22 GiB` |
+| **Two `64K` sessions** (`128K` combined KV / `2 × 512` tok, daily) | **`1,090.3 tok/s`** | **`88.9 tok/s`** (`45.3 + 43.6`) | `15.43 GiB` |
+| **One `128K` + one `16K` session** (`147K` combined KV / `2 × 512` tok, daily) | `— (cached)` | **`83.7 tok/s`** (`42.2 + 41.5`) | `15.43 GiB` |
+| **One `128K` + one `64K` session** (`197K` combined KV / `2 × 512` tok, daily) | `— (cached)` | **`81.8 tok/s`** (`41.1 + 40.7`) | `15.43 GiB` |
 
 ## Test Hardware & Setup
 
 | Item | Specification / Configuration |
 |---|---|
 | **GPU** | AMD Radeon Instinct **MI50 16GB** (`gfx906` / Vega 20, 60 CU, 16 GiB HBM2 @ 1000 MHz, PCIe 4.0 x16) |
-| **Power Cap** | Locked at **140 W** (sustained low-noise / thermal-constrained operation) |
+| **Power Cap** | Locked at **140 W** (low-noise / thermal-constrained operation) |
 | **CPU** | Intel Core **i5-13500** (14 cores / 20 threads: 6 P-cores + 8 E-cores) |
-| **System Memory** | **32 GB DDR5-6400 MT/s** (dual-channel 2 × 16 GB, configured at `6400 MT/s`) |
+| **System Memory** | **32 GB DDR5-6400 MT/s** (dual-channel 2 × 16 GB) |
 | **Software Stack** | Linux `6.12` / ROCm `6.3.4` (`AMDGPU_TARGETS=gfx906`), rebased on upstream `llama.cpp` (`3a4d304`) |
 | **Model & Quantization** | [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF): target **`Q4_K_M`** (`35 GB`) + Slim MTP **`Q4_K_M`** (`1.3 GB`, `n_max=1`) + vision `mmproj` **`BF16`** (`861 MB`, CPU-side) + **`Q8_0`** KV Cache |
-| **Key Server Flags** | `--ctx-size 221184` (`--cache-type-k q8_0 --cache-type-v q8_0`), `--moe-cache-mib 6700` (~36% experts resident in HBM2), `--parallel 2 --kv-unified`, `--flash-attn on`, `--batch-size 8192 --ubatch-size 8192` |
+| **Key Server Flags** | `--ctx-size 221184` (`q8_0` K/V), `--moe-cache-mib 6700` (~36% experts resident in HBM2), `--parallel 2 --kv-unified`, `--flash-attn on`, `--batch-size 8192 --ubatch-size 8192` |
 
 ## Key Optimizations
 
-- **`gfx906` GEMM / GEMV Kernels**: Arbitrary-chunk `Q4_K/Q6_K` planar prefill (`dense_planar_q4_any`), half-wave zero-idle-lane `K=512` `MMVQ`, vectorized BF16/F32 `MMVF`, and opt-in `v_pk_fma_f16` BF16 prefill (`MI50_BF16_PREFILL_HB=1`) for validated workloads.
-- **`Q8_1` Activation Caching & Operator Fusion**: Cross-projection `src1_q8_1` reuse in `MMVQ` and `MMQ` (including bundled routed MoE caching), fused `Q8_1` emission directly from `rms_norm_mul` and `unary_gated` (SwiGLU/GeGLU), 6-in-1 Gate+Up+SwiGLU fusion across `--moe-cache` views, and 4-in-1 shared-expert gate-mul-add fusion.
-- **16 GiB MoE Overflow & Heterogeneous CPU/GPU Scheduling**: `O(N·K)` counting-sort `mm_ids_helper`, device-side MoE routing (`MI50_QWEN4_MOE_DEV_ROUTE=1`), runtime-dispatched AVX-VNNI / AVX2 multi-token fused `Q4_K`/`Q6_K` CPU miss kernels with fused Phase 1+3 quantization (cpuset/topology-aware, 13 physical cores on i5-13500), and concurrent-only miss-driven adaptive async swap DMA (`8`-slot / `16.09 MiB` initial `ROCm_Host` pinned staging covering expert weights and dirty slot maps, falling back to direct uploads if unavailable, lazily expanding to `64` slots / `128.31 MiB` on the first eligible elevated concurrent `C>=2` swap whose planned stageable swaps exceed remaining available staging slots while keeping the existing staging buffer if expansion fails; `C=1` retains synchronous modulo swaps).
-- **Multi-Shape ROCm HIP Graphs & Slim MTP Speculative Decoding**: Graph caching keyed by topology and representative tensor shapes (avoiding ROCm `hipGraphExecUpdate` crashes under dynamic shapes), deferred MTP state commit, rolling draft KV trimming, single-step accepted KV cell retention, and unified mixed-length (`2+1`) draft batching with zero-layer recurrent caches (`split_simple`).
-- **Hybrid Architecture Kernels**: Vectorized Gated DeltaNet (GDN) linear attention with register RMSNorm, 4-stream Hyper-Connections (`dsv4_hc_pre`/`post` and fused paths), and QSA sparse attention / Lightning Indexer.
+- **`gfx906` GEMM / GEMV Kernels**: Planar `Q4_K`/`Q6_K` long-context prefill (`dense_planar_q4_any`), half-wave `K=512` `MMVQ`, vectorized BF16/F32 `MMVF`, and opt-in `v_pk_fma_f16` BF16 prefill (`MI50_BF16_PREFILL_HB=1`).
+- **`Q8_1` Activation Caching & Fusion**: Cross-projection `src1_q8_1` reuse in `MMVQ`/`MMQ`, fused `Q8_1` output from `rms_norm_mul` and SwiGLU/GeGLU (`unary_gated`), 6-in-1 Gate+Up+SwiGLU MoE fusion, and 4-in-1 shared-expert gate-mul-add fusion.
+- **16 GiB MoE Overflow & CPU/GPU Scheduling**: `O(N·K)` counting-sort `mm_ids_helper`, device-side MoE routing (`MI50_QWEN4_MOE_DEV_ROUTE=1`), runtime AVX-VNNI/AVX2 fused `Q4_K`/`Q6_K` CPU miss kernels (topology/cpuset-aware), and adaptive async DMA staging for concurrent expert swaps (`16 MiB` initial pinned buffer, expanding to `128 MiB` under heavy `C>=2` bursts).
+- **Multi-Shape HIP Graphs, Slim MTP & Unified-KV Queueing**: Topology/shape-keyed HIP graph caching (avoiding ROCm `hipGraphExecUpdate` crashes), deferred MTP state commit, rolling draft KV trimming, mixed-length (`2+1`) draft batching, and automatic queueing in `--kv-unified` mode when incoming concurrent requests would exceed total KV capacity.
+- **Hybrid Architecture Kernels**: Vectorized Gated DeltaNet (GDN) linear attention, 4-stream Hyper-Connections (`dsv4_hc`), and QSA sparse attention / Lightning Indexer.
 
 ## Applicability to Other Models
 
-Although tuned first for Qwen4-35B-A3B, **more than half of the underlying optimizations benefit other models as well**. All `gfx906`-specific kernels are guarded by `GGML_CUDA_CC_VEGA20` and safely fall back to upstream paths on NVIDIA or other AMD GPUs while keeping backend-agnostic improvements active:
+More than half of these optimizations benefit other GGUF and MoE models. All `gfx906`-specific kernels are guarded by `GGML_CUDA_CC_VEGA20` and safely fall back to upstream paths on other GPUs:
 
 | Scope | Optimizations That Apply | Representative Models |
 |---|---|---|
-| **Nearly All GGUF Models (General Layer)** | `MMVQ`/`MMQ` `Q8_1` activation caches, fused `unary_gated` `Q8_1` output, `dense_planar_q4_any` long prefill, vectorized BF16/F32 `MMVF`, multi-shape HIP Graph caching & ROCm stability | Llama 3, Qwen2.5 / Qwen3 Dense, Mistral, Gemma (largest gains on `Q4_K` / `Q6_K` / `BF16`) |
-| **All MoE & Speculative Decoding Models** | `O(N·K)` counting-sort `mm_ids_helper`, routed `MMQ` bundled `q8_1` cache, 6-in-1 fusion across `--moe-cache`, 4-in-1 shared-expert fusion, device-side MoE routing (single-GPU `ROCm0`, `1–8`-token ubatches, host-resident MoE experts cached via `--moe-cache-mib` with `--moe-cache-cpu-share > 0` and `≥ 8` zero slots, `≤ 64` layers, `≤ 256` experts, `n_embd ≤ 2048`, `n_ff ≤ 1024`, separate `gate`/`up`/`down` tensors with matching `gate`/`up` CPU dot type and quantized dot-input row sizes `≤ 8192 B` for `gate`/`up` and `≤ 2048 B` for `down`, backend-supported top-8 `MUL_MAT_ID`, unclamped SwiGLU, default/`F32` precision without expert biases/scales/LoRA/Hadamard/`weight_before_ffn`/`cb_eval`; unsupported ubatches, layers, or models fall back to the stock MoE cache when eligible, or otherwise directly to uncached expert weights) + heterogeneous CPU fallback, `K=512` fine-grained half-wave `MMVQ`, deferred MTP & rolling draft KV | Qwen3-30B-A3B / Qwen3-235B-A22B, DeepSeek-V2 / V3 / R1, Mixtral, GLM-4.5 MoE |
-| **Next-Gen Hybrid Architectures** | Gated DeltaNet (GDN) kernels, 4-stream Hyper-Connections (HC), `DKQ=DV=256` sparse QSA / Lightning Indexer | Qwen3-Next / Qwen3.5 (GDN), DeepSeek-V4-class models (HC / sparse attention) |
-| **Qwen4-Specific Only** | `qwen4exp.cpp` graph cropping & PLE wiring, `MI50_QWEN4_MOE_HOT_ADMISSION` / `PINNED_FILL` (gated to `LLM_ARCH_QWEN4EXP`), `top-8` router kernel | Qwen4-35B-A3B |
+| **General GGUF Models** | `MMVQ`/`MMQ` `Q8_1` activation caches, fused `unary_gated` `Q8_1` output, `dense_planar_q4_any` prefill, vectorized BF16/F32 `MMVF`, multi-shape HIP Graph caching, unified-KV admission queueing | Llama 3, Qwen2.5 / Qwen3 Dense, Mistral, Gemma (largest gains on `Q4_K` / `Q6_K` / `BF16`) |
+| **MoE & Speculative Models** | Counting-sort `mm_ids_helper`, routed `MMQ` `q8_1` cache, 6-in-1 MoE & 4-in-1 shared-expert fusion, `K=512` `MMVQ`, deferred MTP & rolling draft KV, plus opt-in device-side MoE routing with heterogeneous CPU fallback (automatically falls back to stock MoE cache on unsupported shapes/models) | Qwen3-30B-A3B / Qwen3-235B-A22B, DeepSeek-V2 / V3 / R1, Mixtral, GLM-4.5 MoE |
+| **Hybrid Architectures** | Gated DeltaNet (GDN) kernels, 4-stream Hyper-Connections (HC), sparse QSA / Lightning Indexer | Qwen3-Next / Qwen3.5 (GDN), DeepSeek-V4-class models |
+| **Qwen4-Specific** | `qwen4exp.cpp` graph cropping & PLE wiring, `MI50_QWEN4_MOE_HOT_ADMISSION` / `PINNED_FILL`, `top-8` router kernel | Qwen4-35B-A3B |
 
 ## Quick Build & Launch (ROCm / `gfx906`)
 
@@ -118,8 +136,8 @@ MI50_QWEN4_MTP_TAIL_MAX=4096 \
 
 > Notes:
 > - **Vision**: replace `--no-mmproj` with `--mmproj ./models/mmproj-Qwen4-35B-A3B-BF16.gguf --no-mmproj-offload`.
-> - **Other CPUs / GPUs**: tune `--threads` / `--threads-batch` to your CPU core/thread count. On a **32 GB MI50**, you can drop the `--override-tensor` / `--moe-cache-*` flags and keep all MoE experts directly in VRAM.
-> - **Other Models**: general optimizations (`Q8_1` caches, `MMQ` cache, multi-shape HIP Graphs, `dense_planar_q4_any`, counting-sort `mm_ids`, 6-in-1 fusion) are enabled by default without needing the Qwen4-specific flags above. For other large MoE models overflowing 16 GB VRAM that meet the dev-route eligibility criteria in the applicability table above, you can opt into `MI50_QWEN4_MOE_DEV_ROUTE=1` alongside `--moe-cache-mib` and `--moe-cache-cpu-share 1` (unsupported ubatches, layers, or models fall back to the stock MoE cache when eligible, or otherwise directly to uncached expert weights).
+> - **Other CPUs / GPUs**: tune `--threads` / `--threads-batch` to your CPU. On a **32 GB MI50**, drop `--override-tensor` and `--moe-cache-*` to keep all MoE experts directly in VRAM.
+> - **Other Models**: general optimizations (`Q8_1` caches, `MMQ` cache, multi-shape HIP Graphs, `dense_planar_q4_any`, counting-sort `mm_ids`, 6-in-1 fusion) are enabled by default. For large MoE models overflowing 16 GB VRAM (single-GPU `ROCm0`, `≤ 64` layers, `≤ 256` experts, top-8 SwiGLU), you can opt into `MI50_QWEN4_MOE_DEV_ROUTE=1` alongside `--moe-cache-mib` and `--moe-cache-cpu-share 1` (unsupported layers/models fall back automatically).
 
 ---
 

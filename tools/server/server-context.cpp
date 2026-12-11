@@ -1923,6 +1923,52 @@ private:
         return res;
     }
 
+    // In unified KV mode, defer an incoming task when currently active slots plus
+    // the new task would exceed the shared KV pool, so concurrent large-context
+    // requests queue cleanly instead of colliding with "Context size has been exceeded."
+    // Tasks exceeding a single slot's n_ctx are never deferred so they fail fast.
+    bool should_defer_for_unified_kv(const server_task & task, const server_slot & target_slot, size_t n_child_tasks) const {
+        if (!params_base.kv_unified || !llama_get_memory(ctx_tgt) || n_ctx <= 0) {
+            return false;
+        }
+
+        const int64_t task_prompt = (int64_t) task.n_tokens();
+        if (task_prompt > target_slot.n_ctx) {
+            return false;
+        }
+
+        int64_t active_kv = 0;
+        int     n_active  = 0;
+        for (const auto & s : slots) {
+            if (!s.is_processing()) {
+                continue;
+            }
+            ++n_active;
+            const int64_t cur = (s.state == SLOT_STATE_STARTED && s.task)
+                ? (int64_t) s.task->n_tokens()
+                : std::max<int64_t>(s.prompt.n_tokens(), s.task ? (int64_t) s.task->n_tokens() : 0);
+            int64_t gen = 0;
+            if (s.task && s.task->need_sampling()) {
+                const int32_t rem = s.n_remaining();
+                gen = rem >= 0 ? std::min<int64_t>(rem, 4096) : 4096;
+            }
+            active_kv += cur + gen;
+        }
+
+        if (n_active == 0) {
+            return false;
+        }
+
+        int64_t task_gen = 0;
+        if (task.need_sampling()) {
+            const int32_t task_n_predict = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+            task_gen = task_n_predict >= 0 ? std::min<int64_t>(task_n_predict, 4096) : 4096;
+        }
+        const int64_t incoming_kv = (1 + (int64_t) n_child_tasks) * (task_prompt + task_gen);
+
+        return active_kv + incoming_kv > (int64_t) n_ctx;
+    }
+
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
         std::vector<common_adapter_lora_info> output = params_base.lora_adapters; // copy
         for (size_t i = 0; i < output.size(); ++i) {
@@ -3073,6 +3119,12 @@ private:
                             queue_tasks.defer(std::move(task));
                             break;
                         }
+                    }
+
+                    if (should_defer_for_unified_kv(task, *slot, child_slots.size())) {
+                        SRV_INF("unified KV capacity busy, deferring task, id_task = %d, prompt_tokens = %d\n", id_task, task.n_tokens());
+                        queue_tasks.defer(std::move(task));
+                        break;
                     }
 
                     // the task is not deferred past this point
