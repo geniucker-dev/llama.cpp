@@ -107,6 +107,27 @@ static __global__ __launch_bounds__(threads, 2) void mmq_projection(const char *
 #endif
 }
 
+static __global__ __launch_bounds__(threads, 2) void mmq_projection_any(const char * packed, const int * y, float * dst, const int cols) {
+#if defined(__gfx906__)
+    constexpr int i = ggml_cuda_mmq_get_I(GGML_TYPE_Q4_K, j, false, GGML_PREC_Q8);
+    extern __shared__ int ids[];
+    if (threadIdx.y == 0) {
+        ids[threadIdx.x] = threadIdx.x;
+    }
+    __syncthreads();
+    const int y0 = blockIdx.x*j;
+    const int x0 = blockIdx.y*i;
+    const int live = min(j, cols - y0);
+    mul_mat_q_process_tile<GGML_TYPE_Q4_K, j, false, false, GGML_PREC_Q8, false, j, stage>(
+        packed, nullptr, x0*layout::blocks, y + size_t(y0)*(sizeof(block_q8_1_mmq)/sizeof(int)), ids,
+        dst + size_t(y0)*layout::rows + x0, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0, nullptr, nullptr,
+        layout::blocks, cols, layout::rows, i - 1, live, 0, layout::blocks);
+#else
+    GGML_UNUSED_VARS(packed, y, dst, cols);
+    NO_DEVICE_CODE;
+#endif
+}
+
 static bool enabled(const ggml_tensor * weight, const ggml_tensor * input, const ggml_tensor * dst, int device) {
     static const bool opt_in = [] {
         const char * flag = getenv("MI50_QWEN4_DENSE_QPLE_PLANAR");
@@ -120,7 +141,7 @@ static bool enabled(const ggml_tensor * weight, const ggml_tensor * input, const
         ggml_is_matrix(weight) && ggml_is_contiguous(weight) &&
         reinterpret_cast<uintptr_t>(weight->data) % alignof(uint4) == 0 &&
         input->type == GGML_TYPE_F32 && input->ne[0] == layout::width &&
-        (input->ne[1] == 8192 || input->ne[1] == 8188) &&
+        input->ne[1] >= 1024 &&
         ggml_is_matrix(input) && ggml_is_contiguous(input) && ggml_is_matrix(dst) && ggml_is_contiguous(dst);
 }
 
@@ -134,9 +155,10 @@ static void launch(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaS
     const dim3 grid(args.ntj, layout::rows/config.I);
     if (args.ncols_dst == 8192) {
         mmq_projection<8192><<<grid, dim3(64, 4), lds, stream>>>(packed.get(), args.y, args.dst);
-    } else {
-        GGML_ASSERT(args.ncols_dst == 8188);
+    } else if (args.ncols_dst == 8188) {
         mmq_projection<8188><<<grid, dim3(64, 4), lds, stream>>>(packed.get(), args.y, args.dst);
+    } else {
+        mmq_projection_any<<<grid, dim3(64, 4), lds, stream>>>(packed.get(), args.y, args.dst, args.ncols_dst);
     }
     CUDA_CHECK(cudaGetLastError());
 }

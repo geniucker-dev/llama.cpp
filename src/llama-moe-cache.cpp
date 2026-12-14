@@ -2910,19 +2910,14 @@ struct llama_moe_cache::impl {
         dev_win_hits   += step_hits;
         dev_win_misses += step_misses;
 
-        // Concurrent-only (current ubatch has >= 2 distinct sequences) miss-driven adaptive swaps for full groups:
-        // - Synchronized single-sequence C=1 decode (including after concurrency drops back to 1): preserves exact
-        //   synchronous modulo swap cadence (dev_step_count % dev_swap_period == 0, deferred rather than skipped if
-        //   allow_swaps=false) and dev_swap_cap / 0.96 decay / 1.75 threshold, starting with 8-slot initial staging
-        //   (and never triggering 64-slot expansion itself; if a prior C>=2 step already expanded staging, that capacity
-        //   remains available).
-        //   (Back-to-back unsynchronized dev-route ubatches are drained in dev_pre_step() before launching the next
-        //   ubatch so shared route_ids cannot be overwritten.)
-        // - Concurrent C>=2 with elevated miss rate (>=22% / >=32%): plans swaps first, and lazily expands staging
-        //   to 64 slots only when actual threshold-passing stageable swaps exceed held pinned capacity.
-        const bool use_concurrent_policy = step_multi_seq;
+        // Miss-driven adaptive swaps for full groups (concurrent C>=2 or elevated-miss C=1 >=22%):
+        // - Warm C=1 decode (miss rate < 22%): preserves exact synchronous modulo swap cadence
+        //   (dev_step_count % dev_swap_period == 0) and dev_swap_cap / 0.96 decay / 1.75 threshold.
+        // - Concurrent C>=2 or elevated-miss C=1 (>=22% / >=32%): plans swaps first and lazily expands
+        //   pinned staging to 64 slots when needed, copying staged weights in parallel across threads.
         const size_t win_tot = dev_win_hits + dev_win_misses;
         const double win_miss_rate = win_tot > 0 ? (double) dev_win_misses / (double) win_tot : 0.0;
+        const bool use_concurrent_policy = step_multi_seq || (win_tot >= 128 && win_miss_rate >= 0.22);
         const size_t since_swap = dev_step_count - dev_last_swap_step;
         int eff_period = dev_swap_period;
         int eff_cap    = dev_swap_cap;
@@ -3157,6 +3152,78 @@ struct llama_moe_cache::impl {
                 dev_win_hits = 0;
                 dev_win_misses = 0;
                 dev_c1_swap_deferred = false;
+                uint8_t * stage_base = dev_dma_buf ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_dma_buf.get())) : nullptr;
+                struct staged_copy {
+                    size_t sw_idx;
+                    uint8_t * pkt;
+                };
+                std::vector<staged_copy> staged_copies;
+                staged_copies.reserve(n_commit);
+                auto flush_staged = [&]() {
+                    if (staged_copies.empty()) {
+                        return;
+                    }
+                    auto copy_one = [&](size_t idx) {
+                        const auto & job = staged_copies[idx];
+                        const auto & sw  = dev_swap_planned[job.sw_idx];
+                        const layer & l  = layers[sw.new_il];
+                        size_t off = 0;
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const ggml_tensor * w = l.experts[ip];
+                            const size_t nb = w->nb[2];
+                            std::memcpy(job.pkt + off, static_cast<const uint8_t *>(w->data) + (size_t) sw.new_e * nb, nb);
+                            off += nb;
+                        }
+                    };
+                    const size_t n_jobs = staged_copies.size();
+                    const size_t n_thr  = n_jobs >= 4 ? std::min<size_t>(n_jobs, 8) : 1;
+                    if (n_thr > 1) {
+                        std::atomic<size_t> next_job{0};
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_thr - 1);
+                        for (size_t t = 0; t < n_thr - 1; ++t) {
+                            workers.emplace_back([&]() {
+                                for (;;) {
+                                    const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                                    if (idx >= n_jobs) {
+                                        break;
+                                    }
+                                    copy_one(idx);
+                                }
+                            });
+                        }
+                        for (;;) {
+                            const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= n_jobs) {
+                                break;
+                            }
+                            copy_one(idx);
+                        }
+                        for (auto & th : workers) {
+                            th.join();
+                        }
+                    } else {
+                        for (size_t idx = 0; idx < n_jobs; ++idx) {
+                            copy_one(idx);
+                        }
+                    }
+                    for (const auto & job : staged_copies) {
+                        const auto & sw = dev_swap_planned[job.sw_idx];
+                        const layer & l = layers[sw.new_il];
+                        const group & g = groups[sw.ig];
+                        size_t off = 0;
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const ggml_tensor * w = l.experts[ip];
+                            ggml_tensor * bank = g.banks[ip];
+                            const size_t nb = w->nb[2];
+                            ggml_backend_tensor_set_async(backend, bank, job.pkt + off, (size_t) sw.slot * nb, nb);
+                            off += nb;
+                            dev_stat_upload_bytes += nb;
+                            any_dma = true;
+                        }
+                    }
+                    staged_copies.clear();
+                };
                 for (size_t i = 0; i < n_commit; ++i) {
                     const auto & sw = dev_swap_planned[i];
                     group & g = groups[sw.ig];
@@ -3168,10 +3235,22 @@ struct llama_moe_cache::impl {
                     g.lru.key_of[sw.slot] = new_key;
                     g.lru.use(sw.new_il, new_key);
                     g.lru.move(sw.slot, g.lru.class_of(new_key));
-                    dev_upload_expert(backend, layers[sw.new_il], g, sw.new_e, sw.slot, dma_cursor, any_dma);
                     dev_dirty[sw.new_il] = 1;
                     ++dev_stat_swaps;
+
+                    if (stage_base && sw.staged) {
+                        if (dma_cursor >= dev_dma_slots) {
+                            flush_staged();
+                            ggml_backend_synchronize(backend);
+                            dma_cursor = 0;
+                        }
+                        staged_copies.push_back({ i, stage_base + dma_cursor * dev_dma_stride });
+                        ++dma_cursor;
+                    } else {
+                        dev_upload_expert(backend, layers[sw.new_il], g, sw.new_e, sw.slot, dma_cursor, any_dma);
+                    }
                 }
+                flush_staged();
                 for (size_t ig : dev_full_groups) {
                     group & g = groups[ig];
                     for (int32_t il : g.layers) {

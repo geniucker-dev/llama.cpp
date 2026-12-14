@@ -4,20 +4,20 @@
 
 ## Benchmarks — Qwen4-35B-A3B (`Q4_K_M` + Slim MTP)
 
-Measured on a single **MI50 16GB @ 140 W** + **i5-13500** + **32 GB DDR5-6400** running [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF) (**`Q4_K_M`** target + **`Q4_K_M`** Slim MTP `n_max=1` + **`Q8_0`** KV cache, `221K` unified context, `--parallel 2 --kv-unified`). All runs stayed at **`≤ 15.48 GiB` VRAM** with **`0` host swap** and verified bit-exact greedy parity.
+Measured on a single **MI50 16GB @ 140 W** + **i5-13500** + **32 GB DDR5-6400** running [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF) (**`Q4_K_M`** target + **`Q4_K_M`** Slim MTP `n_max=1` + **`Q8_0`** KV cache, `221K` unified context, `--parallel 2 --kv-unified`). All runs stayed at **`≤ 15.43 GiB` VRAM** with **`0` host swap**.
 
-*Sampling terms: **greedy** = `temp=0`; **daily** = `temp=0.7, top_p=0.95, top_k=20`.*
+*Sampling terms: **greedy** = `temp=0`; **daily** = `temp=0.6, top_p=0.95, top_k=20`.*
 
 ### Single-Stream (`C=1`)
 
 | Workload (Prompt / Output) | Prefill | Decode | Peak VRAM | Notes |
 |---|---:|---:|---:|---|
-| **Short** (`472` / `256`–`512` tok) | **`296.5 tok/s`** | **`94.3 tok/s`** greedy (`97.3` peak) / **`91.5`** daily | `14.62 GiB` | Warm decode; short prompt amortizes MoE streaming |
-| **16K** (`16,384` / `1,024` tok) | **`1,253.3 tok/s`** | **`63.6 tok/s`** greedy / **`66.5`** daily | `15.38 GiB` | `1,248.6` prefill / `66.2` decode on 16K thinking |
-| **80K Long Thinking** (`82,392` / `4,096` tok) | **`1,072.8 tok/s`** | **`73.1 tok/s`** daily | `15.48 GiB` | `132.8 s` total (`76.8 s` prefill + `56.0 s` decode) |
-| **128K Cold** (`131,072` / `512`–`4,096` tok) | **`1,090.3 tok/s`** | **`73.5 tok/s`** greedy / **`70.2–71.3`** daily | `15.37 GiB` | `70.2` (`512` tok) / `71.3` (`4,096` tok, `177.7 s` total) |
-| **128K Cached Follow-Up** (`131K` cached / `1,024` out) | `— (cached)` | **`63.6 tok/s`** daily | `15.42 GiB` | `0.91 s` TTFT reusing cached `131K` KV |
-| **205K Vision + Text** (`205,001` / `512` tok) | **`973.1 tok/s`** | **`60.7 tok/s`** | `15.40 GiB` | `mmproj-BF16` on CPU (`49` image tokens, `219.2 s` total) |
+| **Short** (`472` / `256`–`512` tok) | **`294.4 tok/s`** | **`100.3 tok/s`** greedy (`102.2` peak) / **`91.7`** daily | `14.62 GiB` | `100.3` cold & `99.9–101.1` warm greedy (`18.6 ms/rd`) |
+| **16K** (`16,384` / `1,024` tok) | **`1,259.9 tok/s`** | **`86.7 tok/s`** greedy / **`92.0`** daily | `15.37 GiB` | `1,265.7` prefill / `80.7` decode on 16K thinking |
+| **80K Long Thinking** (`82,136` / `4,096` tok) | **`1,110.8 tok/s`** | **`77.0 tok/s`** daily | `15.43 GiB` | `127.1 s` total (`73.9 s` prefill + `53.2 s` decode) |
+| **128K Cold** (`131,072` / `512`–`4,096` tok) | **`1,103.6 tok/s`** | **`72.0 tok/s`** greedy / **`75.3–77.1`** daily | `15.43 GiB` | `75.3` (`512` tok) / `77.1` (`4,096` tok, `173.8 s` total) |
+| **128K Cached Follow-Up** (`131K` cached / `1,024` out) | `— (cached)` | **`72.1 tok/s`** daily | `15.43 GiB` | `1.06 s` TTFT reusing cached `131K` KV (`15.3 s` total) |
+| **205K Vision + Text** (`205,001` / `512` tok) | **`983.9 tok/s`** | **`63.0 tok/s`** | `15.42 GiB` | `mmproj-BF16` on CPU (`49` image tokens, `216.5 s` total) |
 
 ### Concurrent Dual-Stream (`C=2`, `--parallel 2 --kv-unified`)
 
@@ -25,12 +25,12 @@ Both slots share the `221K` unified KV pool. Pairs that fit within `221K` combin
 
 | Concurrent Sessions (Output per Stream) | Prefill | Total Decode (Per Stream) | Peak VRAM |
 |---|---:|---:|---:|
-| **Short, same topic** (`2 × 256` tok, greedy) | `—` | **`124.7 tok/s`** (`61–64` each) | `15.22 GiB` |
-| **Short, different topics** (`2 × 256` tok) | `—` | **`113.7 tok/s`** greedy / **`116.7`** daily (`56–59` each) | `15.22 GiB` |
-| **Two `4K` prompts** (`5K + 4K` / `2 × 256` tok, greedy) | **`1,084.0 tok/s`** | **`106.1 tok/s`** (`52–54` each) | `15.22 GiB` |
-| **Two `64K` sessions** (`128K` combined KV / `2 × 512` tok, daily) | **`1,090.3 tok/s`** | **`88.9 tok/s`** (`45.3 + 43.6`) | `15.43 GiB` |
-| **One `128K` + one `16K` session** (`147K` combined KV / `2 × 512` tok, daily) | `— (cached)` | **`83.7 tok/s`** (`42.2 + 41.5`) | `15.43 GiB` |
-| **One `128K` + one `64K` session** (`197K` combined KV / `2 × 512` tok, daily) | `— (cached)` | **`81.8 tok/s`** (`41.1 + 40.7`) | `15.43 GiB` |
+| **Short, same topic** (`2 × 256` tok, greedy) | `—` | **`114.6 tok/s`** (`57–58` each) | `15.17 GiB` |
+| **Short, different topics** (`2 × 256` tok) | `—` | **`118.1 tok/s`** greedy / **`118.1`** daily (`58–60` each; `129.3` peak) | `15.17 GiB` |
+| **Two `4K` prompts** (`5K + 4K` / `2 × 256` tok, greedy) | **`1,197.4 tok/s`** | **`110.0 tok/s`** (`54.3 + 55.7`) | `15.17 GiB` |
+| **Two `64K` sessions** (`128K` combined KV / `2 × 512` tok, daily) | **`1,116.5 tok/s`** | **`90.8 tok/s`** (`44.9 + 45.9`) | `15.43 GiB` |
+| **One `128K` + one `16K` session** (`147K` combined KV / `2 × 512` tok, daily) | `— (cached)` | **`92.5 tok/s`** (`44.6 + 47.9`) | `15.43 GiB` |
+| **One `128K` + one `64K` session** (`197K` combined KV / `2 × 512` tok, daily) | `— (cached)` | **`89.3 tok/s`** (`43.5 + 45.8`) | `15.43 GiB` |
 
 ## Test Hardware & Setup
 
@@ -46,11 +46,11 @@ Both slots share the `221K` unified KV pool. Pairs that fit within `221K` combin
 
 ## Key Optimizations
 
-- **`gfx906` GEMM / GEMV Kernels**: Planar `Q4_K`/`Q6_K` long-context prefill (`dense_planar_q4_any`), half-wave `K=512` `MMVQ`, vectorized BF16/F32 `MMVF`, and opt-in `v_pk_fma_f16` BF16 prefill (`MI50_BF16_PREFILL_HB=1`).
+- **`gfx906` GEMM / GEMV Kernels**: Planar `Q4_K`/`Q6_K` prefill generalized to arbitrary chunks `>= 1024` (`dense_planar_q4_any`, `dense_output_planar`, `dense_qple_planar`), half-wave `K=512` `MMVQ`, `wave32` + 2-row-per-block vectorized BF16/F32 `MMVF`, parallel-suffix + single-block fused radix `top_k`, and opt-in `v_pk_fma_f16` BF16 prefill/MTP down to `ne11 > 8` (`MI50_BF16_PREFILL_HB=1`).
 - **`Q8_1` Activation Caching & Fusion**: Cross-projection `src1_q8_1` reuse in `MMVQ`/`MMQ`, fused `Q8_1` output from `rms_norm_mul` and SwiGLU/GeGLU (`unary_gated`), 6-in-1 Gate+Up+SwiGLU MoE fusion, and 4-in-1 shared-expert gate-mul-add fusion.
-- **16 GiB MoE Overflow & CPU/GPU Scheduling**: `O(N·K)` counting-sort `mm_ids_helper`, device-side MoE routing (`MI50_QWEN4_MOE_DEV_ROUTE=1`), runtime AVX-VNNI/AVX2 fused `Q4_K`/`Q6_K` CPU miss kernels (topology/cpuset-aware), and adaptive async DMA staging for concurrent expert swaps (`16 MiB` initial pinned buffer, expanding to `128 MiB` under heavy `C>=2` bursts).
+- **16 GiB MoE Overflow & CPU/GPU Scheduling**: `O(N·K)` counting-sort `mm_ids_helper`, device-side MoE routing (`MI50_QWEN4_MOE_DEV_ROUTE=1`), runtime AVX-VNNI/AVX2 fused `Q4_K`/`Q6_K` CPU miss kernels (topology/cpuset-aware), and miss-driven adaptive async DMA staging (`>= 22%` miss rate on both `C=1` and `C>=2`, expanding pinned staging from `16 MiB` to `128 MiB` with 8-thread parallel staging copies).
 - **Multi-Shape HIP Graphs, Slim MTP & Unified-KV Queueing**: Topology/shape-keyed HIP graph caching (avoiding ROCm `hipGraphExecUpdate` crashes), deferred MTP state commit, rolling draft KV trimming, mixed-length (`2+1`) draft batching, and automatic queueing in `--kv-unified` mode when incoming concurrent requests would exceed total KV capacity.
-- **Hybrid Architecture Kernels**: Vectorized Gated DeltaNet (GDN) linear attention, 4-stream Hyper-Connections (`dsv4_hc`), and QSA sparse attention / Lightning Indexer.
+- **Hybrid Architecture Kernels**: Vectorized Gated DeltaNet (GDN) linear attention, 4-stream Hyper-Connections (`dsv4_hc`), and QSA sparse attention / Lightning Indexer (sparse VEC decode active from `8K` KV).
 
 ## Applicability to Other Models
 

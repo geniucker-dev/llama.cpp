@@ -621,7 +621,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
         use_sparse = enabled && cc == GGML_CUDA_CC_VEGA20 && Q->ne[1] == 1 && Q->ne[2] == 16 && Q->ne[3] == 1 &&
             K->type == type_K && V->type == type_V && K->ne[0] == D && V->ne[0] == D &&
             K->ne[2] == 2 && V->ne[2] == 2 && K->ne[3] == 1 && V->ne[3] == 1 && K->ne[1] == V->ne[1] &&
-            K->ne[1] >= 32768 && K->ne[1] <= 1048576 && n_kv_max > 0 && n_kv_max <= K->ne[1]/8 &&
+            K->ne[1] >= 8192 && K->ne[1] <= 1048576 && n_kv_max > 0 && n_kv_max <= K->ne[1]/3 &&
             mask && mask->type == GGML_TYPE_F16 && mask->ne[0] == K->ne[1] && mask->ne[1] == 1 &&
             mask->ne[2] == 1 && mask->ne[3] == 1 && mask->nb[0] == sizeof(half) && max_bias == 0.0f &&
             !dst->src[4] && !dst->src[5] && !ggml_flash_attn_ext_has_bias(dst);

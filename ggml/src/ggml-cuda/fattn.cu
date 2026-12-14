@@ -749,7 +749,7 @@ static bool ggml_cuda_qwen4_qsa_two_rows(const ggml_tensor * dst) {
         q->nb[0] != sizeof(float) || q->nb[1] % 16 || q->nb[2] % 16 || q->nb[3] % 16 ||
         k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || k->ne[0] != 256 || v->ne[0] != 256 ||
         k->ne[2] != 2 || v->ne[2] != 2 || k->ne[3] != 1 || v->ne[3] != 1 || v->ne[1] != n_kv ||
-        n_kv < 32768 || n_kv > 1048576 || n_kv % FATTN_KQ_STRIDE || bound > n_kv/8 ||
+        n_kv < 8192 || n_kv > 1048576 || n_kv % FATTN_KQ_STRIDE || bound > n_kv/3 ||
         !mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != n_kv ||
         mask->ne[1] != n_rows || mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_is_contiguous(mask) ||
         dst->type != GGML_TYPE_F32 || dst->ne[0] != 256 || dst->ne[1] != 16 ||

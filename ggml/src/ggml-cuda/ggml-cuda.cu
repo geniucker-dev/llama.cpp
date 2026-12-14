@@ -2291,7 +2291,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             const char * v = std::getenv("MI50_BF16_PREFILL_HB");
             return v && v[0] == '1';
         }();
-        if (cc == GGML_CUDA_CC_VEGA20 && vega20_bf16_hb && src1->ne[1] > 32) {
+        if (cc == GGML_CUDA_CC_VEGA20 && vega20_bf16_hb && src1->ne[1] > 8) {
             // Opt-in fast FP16 path on MI50 (gfx906) for validated BF16 workloads within FP16 dynamic range.
             compute_type = GGML_TYPE_F16;
         } else if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {

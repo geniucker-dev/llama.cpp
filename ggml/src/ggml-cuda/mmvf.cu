@@ -1448,27 +1448,124 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
 
 #if defined(GGML_USE_HIP)
 template <int ncols_dst, int nwarps>
-static __global__ void __launch_bounds__(nwarps * 64) mmvf_bf16_gfx906_vec8_scale_silu(
+static __global__ void __launch_bounds__(nwarps * 64) mmvf_bf16_gfx906_vec8_scale_silu_2r(
         const nv_bfloat16 * __restrict__ x, const float * __restrict__ y,
         float * __restrict__ dst_scale, float * __restrict__ dst_silu,
-        const int ncols, const int n_lo, const int stride_row, const int stride_col_y,
+        const int ncols, const int nrows, const int n_lo, const int stride_row, const int stride_col_y,
         const int stride_col_scale, const int stride_col_silu, const float scale) {
     constexpr int wave = 64;
     constexpr int nthreads = nwarps * wave;
     const int tid = threadIdx.x;
     const int lane = tid & (wave - 1);
     const int warp = tid >> 6;
-    const int row = blockIdx.x;
+    const int row0 = blockIdx.x * 2;
+    const int row1 = row0 + 1;
+    const bool has_row1 = row1 < nrows;
 
-    const nv_bfloat16 * __restrict__ x_row = x + int64_t(row) * stride_row;
-    float sum[ncols_dst];
+    const nv_bfloat16 * __restrict__ x_row0 = x + int64_t(row0) * stride_row;
+    const nv_bfloat16 * __restrict__ x_row1 = has_row1 ? (x + int64_t(row1) * stride_row) : x_row0;
+    float sum0[ncols_dst];
+    float sum1[ncols_dst];
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
-        sum[j] = 0.0f;
+        sum0[j] = 0.0f;
+        sum1[j] = 0.0f;
     }
 
     for (int k0 = 0; k0 < ncols; k0 += nthreads * 8) {
-        const uint4 w = reinterpret_cast<const uint4 *>(x_row + k0)[tid];
+        const uint4 w0 = reinterpret_cast<const uint4 *>(x_row0 + k0)[tid];
+        const uint4 w1 = reinterpret_cast<const uint4 *>(x_row1 + k0)[tid];
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(y + int64_t(j) * stride_col_y + k0);
+            const float4 ya = y4[2 * tid];
+            const float4 yb = y4[2 * tid + 1];
+            sum0[j] = fmaf(__uint_as_float(w0.x << 16),          ya.x, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.x & 0xFFFF0000u),  ya.y, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.y << 16),          ya.z, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.y & 0xFFFF0000u),  ya.w, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.z << 16),          yb.x, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.z & 0xFFFF0000u),  yb.y, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.w << 16),          yb.z, sum0[j]);
+            sum0[j] = fmaf(__uint_as_float(w0.w & 0xFFFF0000u),  yb.w, sum0[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.x << 16),          ya.x, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.x & 0xFFFF0000u),  ya.y, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.y << 16),          ya.z, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.y & 0xFFFF0000u),  ya.w, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.z << 16),          yb.x, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.z & 0xFFFF0000u),  yb.y, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.w << 16),          yb.z, sum1[j]);
+            sum1[j] = fmaf(__uint_as_float(w1.w & 0xFFFF0000u),  yb.w, sum1[j]);
+        }
+    }
+
+    __shared__ float smem[2][nwarps][ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float wsum0 = warp_reduce_sum<wave, true>(sum0[j]);
+        const float wsum1 = warp_reduce_sum<wave, true>(sum1[j]);
+        if (lane == 0) {
+            smem[0][warp][j] = wsum0;
+            smem[1][warp][j] = wsum1;
+        }
+    }
+    __syncthreads();
+
+    if (tid < ncols_dst) {
+        float total0 = smem[0][0][tid];
+        float total1 = smem[1][0][tid];
+#pragma unroll
+        for (int w = 1; w < nwarps; ++w) {
+            total0 += smem[0][w][tid];
+            total1 += smem[1][w][tid];
+        }
+        const float s0 = total0 * scale;
+        if (dst_scale != nullptr) {
+            dst_scale[int64_t(tid) * stride_col_scale + row0] = s0;
+        }
+        if (row0 < n_lo) {
+            dst_silu[int64_t(tid) * stride_col_silu + row0] = s0 / (1.0f + expf(-s0));
+        }
+        if (has_row1) {
+            const float s1 = total1 * scale;
+            if (dst_scale != nullptr) {
+                dst_scale[int64_t(tid) * stride_col_scale + row1] = s1;
+            }
+            if (row1 < n_lo) {
+                dst_silu[int64_t(tid) * stride_col_silu + row1] = s1 / (1.0f + expf(-s1));
+            }
+        }
+    }
+}
+
+template <int ncols_dst>
+static __global__ void __launch_bounds__(256) mmvf_bf16_gfx906_wave32_hc_pre_256(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y,
+        const float * __restrict__ xn, float * __restrict__ dst,
+        const int n_embd, const int stride_row, const int stride_col_y,
+        const int sx1, const int sx2, const int stride_col_dst, const float hc_scale) {
+    constexpr int wave = 64;
+    constexpr int warps_per_block = 4;
+    constexpr int hc = 4;
+    const int lane   = threadIdx.x & (wave - 1);
+    const int lane32 = lane & 31;
+    const int half   = lane >> 5;
+    const int warp   = threadIdx.x >> 6;
+    const int i0     = (blockIdx.x * warps_per_block + warp) * 2 + half;
+    if (i0 >= n_embd) {
+        return;
+    }
+
+    float acc[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        acc[j] = 0.0f;
+    }
+
+#pragma unroll
+    for (int ih = 0; ih < hc; ++ih) {
+        const int row = ih * n_embd + i0;
+        const uint4 w = reinterpret_cast<const uint4 *>(x + int64_t(row) * stride_row)[lane32];
         const float w0 = __uint_as_float(w.x << 16);
         const float w1 = __uint_as_float(w.x & 0xFFFF0000u);
         const float w2 = __uint_as_float(w.y << 16);
@@ -1479,42 +1576,29 @@ static __global__ void __launch_bounds__(nwarps * 64) mmvf_bf16_gfx906_vec8_scal
         const float w7 = __uint_as_float(w.w & 0xFFFF0000u);
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
-            const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(y + int64_t(j) * stride_col_y + k0);
-            const float4 ya = y4[2 * tid];
-            const float4 yb = y4[2 * tid + 1];
-            sum[j] = fmaf(w0, ya.x, sum[j]);
-            sum[j] = fmaf(w1, ya.y, sum[j]);
-            sum[j] = fmaf(w2, ya.z, sum[j]);
-            sum[j] = fmaf(w3, ya.w, sum[j]);
-            sum[j] = fmaf(w4, yb.x, sum[j]);
-            sum[j] = fmaf(w5, yb.y, sum[j]);
-            sum[j] = fmaf(w6, yb.z, sum[j]);
-            sum[j] = fmaf(w7, yb.w, sum[j]);
+            const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(y + int64_t(j) * stride_col_y);
+            const float4 ya = y4[2 * lane32];
+            const float4 yb = y4[2 * lane32 + 1];
+            float s = fmaf(w0, ya.x, 0.0f);
+            s = fmaf(w1, ya.y, s);
+            s = fmaf(w2, ya.z, s);
+            s = fmaf(w3, ya.w, s);
+            s = fmaf(w4, yb.x, s);
+            s = fmaf(w5, yb.y, s);
+            s = fmaf(w6, yb.z, s);
+            s = fmaf(w7, yb.w, s);
+            const float gv = warp_reduce_sum<32, true>(s);
+            if (lane32 == 0) {
+                const float xv = xn[int64_t(j) * sx2 + int64_t(ih) * sx1 + i0];
+                acc[j] += xv / (1.0f + expf(-gv));
+            }
         }
     }
 
-    __shared__ float smem[nwarps][ncols_dst];
+    if (lane32 == 0) {
 #pragma unroll
-    for (int j = 0; j < ncols_dst; ++j) {
-        const float wsum = warp_reduce_sum<wave, true>(sum[j]);
-        if (lane == 0) {
-            smem[warp][j] = wsum;
-        }
-    }
-    __syncthreads();
-
-    if (tid < ncols_dst) {
-        float total = smem[0][tid];
-#pragma unroll
-        for (int w = 1; w < nwarps; ++w) {
-            total += smem[w][tid];
-        }
-        const float scaled = total * scale;
-        if (dst_scale != nullptr) {
-            dst_scale[int64_t(tid) * stride_col_scale + row] = scaled;
-        }
-        if (row < n_lo) {
-            dst_silu[int64_t(tid) * stride_col_silu + row] = scaled / (1.0f + expf(-scaled));
+        for (int j = 0; j < ncols_dst; ++j) {
+            dst[int64_t(j) * stride_col_dst + i0] = hc_scale * acc[j];
         }
     }
 }
@@ -1623,20 +1707,21 @@ bool ggml_cuda_mmvf_bf16_hc_down_silu(
         uintptr_t(w->data) % alignof(uint4) != 0 || uintptr_t(xn->data) % alignof(float4) != 0) {
         return false;
     }
-    const ggml_cuda_kernel_launch_params lp = { dim3(int(nrows)), dim3(256), 0, ctx.stream() };
+    const int nblocks = int((nrows + 1) / 2);
+    const ggml_cuda_kernel_launch_params lp = { dim3(nblocks), dim3(256), 0, ctx.stream() };
     const auto * x_d = (const nv_bfloat16 *) w->data;
     const auto * y_d = (const float *) xn->data;
     auto * ds_d = dst_scale ? (float *) dst_scale->data : nullptr;
     auto * dl_d = (float *) dst_silu->data;
     switch (ncols_dst) {
-        case 1: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<1, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 2: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<2, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 3: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<3, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 4: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<4, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 5: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<5, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 6: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<6, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 7: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<7, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
-        case 8: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu<8, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 1: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<1, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 2: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<2, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 3: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<3, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 4: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<4, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 5: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<5, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 6: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<6, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 7: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<7, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
+        case 8: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_vec8_scale_silu_2r<8, 4>, lp, x_d, y_d, ds_d, dl_d, int(ncols), int(nrows), int(n_lo), int(stride_row), int(stride_col_y), int(stride_col_scale), int(stride_col_silu), scale); break;
         default: return false;
     }
     return true;
@@ -1674,6 +1759,26 @@ bool ggml_cuda_mmvf_bf16_hc_up_pre(
     if (stride_row % 4 != 0 || stride_col_y % 4 != 0 ||
         uintptr_t(w_up->data) % alignof(uint2) != 0 || uintptr_t(lo->data) % alignof(float4) != 0) {
         return false;
+    }
+    if (ncols == 256 && stride_row % 8 == 0 && uintptr_t(w_up->data) % alignof(uint4) == 0) {
+        const int nblocks32 = int((n_embd + 7) / 8);
+        const ggml_cuda_kernel_launch_params lp32 = { dim3(nblocks32), dim3(256), 0, ctx.stream() };
+        const auto * x_d  = (const nv_bfloat16 *) w_up->data;
+        const auto * y_d  = (const float *) lo->data;
+        const auto * xn_d = (const float *) xn_3d->data;
+        auto * dst_d      = (float *) dst_mixed->data;
+        switch (ncols_dst) {
+            case 1: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<1>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 2: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<2>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 3: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<3>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 4: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<4>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 5: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<5>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 6: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<6>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 7: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<7>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            case 8: ggml_cuda_kernel_launch(mmvf_bf16_gfx906_wave32_hc_pre_256<8>, lp32, x_d, y_d, xn_d, dst_d, int(n_embd), int(stride_row), int(stride_col_y), int(sx1), int(sx2), int(stride_col_dst), hc_scale); break;
+            default: return false;
+        }
+        return true;
     }
     const int nblocks = int((n_embd + 3) / 4);
     const ggml_cuda_kernel_launch_params lp = { dim3(nblocks), dim3(256), 0, ctx.stream() };
